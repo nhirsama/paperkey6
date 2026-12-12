@@ -1,0 +1,314 @@
+mod common;
+
+use std::fs;
+
+use common::{
+    TempDir, make_aead_secret_tail, make_synthetic_keypair, make_v6_pub_body, run_paperkey6,
+};
+use paperkey6::armor::{ARMOR_PRIVATE_KEY, ARMOR_PUBLIC_KEY, decode_maybe_armored, encode_armor};
+use paperkey6::format::{decode_auto, format_fpr_compact};
+use paperkey6::openpgp::{
+    TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, encode_new_format_packet,
+};
+
+#[test]
+fn cli_dash_stdin_stdout_and_file_permissions() {
+    let tmp = TempDir::new("cli-io");
+    let (tsk, tpk) = make_synthetic_keypair();
+    let tsk_asc = encode_armor(ARMOR_PRIVATE_KEY, &tsk);
+    let tpk_asc = encode_armor(ARMOR_PUBLIC_KEY, &tpk);
+
+    let pub_file = tmp.path().join("pub.asc");
+    let backup_file = tmp.path().join("backup.txt");
+    let restored_file = tmp.path().join("restored.asc");
+    fs::write(&pub_file, &tpk_asc).unwrap();
+
+    // Extract using explicit `-` for stdin and `-o` file output.
+    let ext = run_paperkey6(
+        &["extract", "-", "-o", backup_file.to_str().unwrap()],
+        Some(tsk_asc.as_bytes()),
+    );
+    assert!(
+        ext.status.success(),
+        "extract failed: {}",
+        String::from_utf8_lossy(&ext.stderr)
+    );
+
+    // Restore using explicit `--secrets -` and `-o` file output.
+    let backup_bytes = fs::read(&backup_file).unwrap();
+    let res = run_paperkey6(
+        &[
+            "restore",
+            "--pubring",
+            pub_file.to_str().unwrap(),
+            "--secrets",
+            "-",
+            "-o",
+            restored_file.to_str().unwrap(),
+        ],
+        Some(&backup_bytes),
+    );
+    assert!(
+        res.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&backup_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&restored_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let restored_bin = decode_maybe_armored(&fs::read(&restored_file).unwrap()).unwrap();
+    assert_eq!(restored_bin, tsk);
+}
+
+#[test]
+fn cli_input_format_overrides_reject_mismatched_formats() {
+    let tmp = TempDir::new("cli-fmt");
+    let (tsk, tpk) = make_synthetic_keypair();
+    let pub_file = tmp.path().join("pub.pgp");
+    fs::write(&pub_file, &tpk).unwrap();
+
+    let b16 = run_paperkey6(&["extract"], Some(&tsk)).stdout;
+    let raw = run_paperkey6(&["extract", "-f", "raw"], Some(&tsk)).stdout;
+
+    // --input-format raw with base16 text must fail.
+    let bad1 = run_paperkey6(
+        &[
+            "restore",
+            "--pubring",
+            pub_file.to_str().unwrap(),
+            "--input-format",
+            "raw",
+        ],
+        Some(&b16),
+    );
+    assert!(!bad1.status.success());
+
+    // --input-format base16 with raw binary must fail.
+    let bad2 = run_paperkey6(
+        &[
+            "restore",
+            "--pubring",
+            pub_file.to_str().unwrap(),
+            "--input-format",
+            "base16",
+        ],
+        Some(&raw),
+    );
+    assert!(!bad2.status.success());
+
+    // Explicit matching --input-format succeeds on both inspect and restore.
+    assert!(
+        run_paperkey6(&["inspect", "--input-format", "raw"], Some(&raw))
+            .status
+            .success()
+    );
+    assert!(
+        run_paperkey6(&["inspect", "--input-format", "base16"], Some(&b16))
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn cli_restore_rejects_wrong_pubring_tsk_pubring_missing_and_duplicate_subkey() {
+    let tmp = TempDir::new("cli-restore-err");
+    let (tsk, tpk) = make_synthetic_keypair();
+    let raw_backup = run_paperkey6(&["extract", "-f", "raw"], Some(&tsk)).stdout;
+
+    // 1. Passing a secret key as --pubring must fail.
+    let tsk_file = tmp.path().join("tsk.pgp");
+    fs::write(&tsk_file, &tsk).unwrap();
+    let err_tsk = run_paperkey6(
+        &["restore", "--pubring", tsk_file.to_str().unwrap()],
+        Some(&raw_backup),
+    );
+    assert!(!err_tsk.status.success());
+    assert!(
+        String::from_utf8_lossy(&err_tsk.stderr).contains("secret key packet"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&err_tsk.stderr)
+    );
+
+    // 2. Wrong primary fingerprint in pubring must fail.
+    let other_pub_body = make_v6_pub_body(35, &[0xFFu8; 64]);
+    let mut other_tpk = Vec::new();
+    encode_new_format_packet(TAG_PUBLIC_KEY, &other_pub_body, &mut other_tpk).unwrap();
+    let other_pub_file = tmp.path().join("other-pub.pgp");
+    fs::write(&other_pub_file, &other_tpk).unwrap();
+    let err_wrong = run_paperkey6(
+        &["restore", "--pubring", other_pub_file.to_str().unwrap()],
+        Some(&raw_backup),
+    );
+    assert!(!err_wrong.status.success());
+    assert!(String::from_utf8_lossy(&err_wrong.stderr).contains("fingerprint mismatch"));
+
+    // 3. Pubring missing one of the backed-up subkeys must fail.
+    let p_pub = make_v6_pub_body(35, &[0x10u8; 64]);
+    let mut partial_tpk = Vec::new();
+    encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut partial_tpk).unwrap();
+    let partial_pub_file = tmp.path().join("partial-pub.pgp");
+    fs::write(&partial_pub_file, &partial_tpk).unwrap();
+    let err_missing = run_paperkey6(
+        &["restore", "--pubring", partial_pub_file.to_str().unwrap()],
+        Some(&raw_backup),
+    );
+    assert!(!err_missing.status.success());
+    assert!(String::from_utf8_lossy(&err_missing.stderr).contains("not found"));
+
+    // 4. Pubring with a duplicate subkey must fail.
+    let s1_pub = make_v6_pub_body(35, &[0x20u8; 64]);
+    let mut dup_tpk = tpk.clone();
+    encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s1_pub, &mut dup_tpk).unwrap();
+    let dup_pub_file = tmp.path().join("dup-pub.pgp");
+    fs::write(&dup_pub_file, &dup_tpk).unwrap();
+    let err_dup = run_paperkey6(
+        &["restore", "--pubring", dup_pub_file.to_str().unwrap()],
+        Some(&raw_backup),
+    );
+    assert!(!err_dup.status.success());
+    assert!(String::from_utf8_lossy(&err_dup.stderr).contains("duplicate key fingerprint"));
+}
+
+#[test]
+fn cli_key_filter_validation_and_formatted_prefixes() {
+    let (tsk, _) = make_synthetic_keypair();
+    let full_raw = run_paperkey6(&["extract", "-f", "raw"], Some(&tsk)).stdout;
+    let (backup, _) = decode_auto(&full_raw).unwrap();
+
+    let pri_hex = format_fpr_compact(&backup.primary_fpr);
+    let sub1_hex = format_fpr_compact(&backup.subkeys[0].fingerprint);
+
+    // Formatted lowercase prefix with spaces and colons must work.
+    let formatted_filter = format!(
+        "{}:{}:{}",
+        &pri_hex[0..4].to_lowercase(),
+        &pri_hex[4..8],
+        &pri_hex[8..12].to_lowercase()
+    );
+    let ok = run_paperkey6(
+        &["extract", "--key", &formatted_filter, "-f", "raw"],
+        Some(&tsk),
+    );
+    assert!(
+        ok.status.success(),
+        "formatted --key failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let (filtered, _) = decode_auto(&ok.stdout).unwrap();
+    assert!(filtered.primary_secret.is_some());
+    assert!(filtered.subkeys.is_empty());
+
+    // Selecting primary + subkey 1 yields 1 primary + 1 subkey.
+    let two = run_paperkey6(
+        &[
+            "extract",
+            "--key",
+            &pri_hex[..16],
+            "--key",
+            &sub1_hex[..16],
+            "-f",
+            "raw",
+        ],
+        Some(&tsk),
+    );
+    assert!(two.status.success());
+    let (filtered2, _) = decode_auto(&two.stdout).unwrap();
+    assert!(filtered2.primary_secret.is_some());
+    assert_eq!(filtered2.subkeys.len(), 1);
+    assert_eq!(
+        filtered2.subkeys[0].fingerprint,
+        backup.subkeys[0].fingerprint
+    );
+
+    // Invalid hex filter.
+    let bad_hex = run_paperkey6(&["extract", "--key", "ZZZZ1234"], Some(&tsk));
+    assert!(!bad_hex.status.success());
+    assert!(String::from_utf8_lossy(&bad_hex.stderr).contains("invalid hex"));
+
+    // Non-matching hex filter.
+    let not_found = run_paperkey6(&["extract", "--key", "0000000000000000"], Some(&tsk));
+    assert!(!not_found.status.success());
+    assert!(String::from_utf8_lossy(&not_found.stderr).contains("did not match"));
+
+    // --primary-only conflicts with --key (clap rejects).
+    let conflict = run_paperkey6(
+        &["extract", "--primary-only", "--key", &pri_hex[..16]],
+        Some(&tsk),
+    );
+    assert!(!conflict.status.success());
+}
+
+#[test]
+fn cli_inspect_reports_exact_errors_on_corrupted_backups() {
+    let (tsk, _) = make_synthetic_keypair();
+    let b16 = String::from_utf8(run_paperkey6(&["extract"], Some(&tsk)).stdout).unwrap();
+    let mut raw = run_paperkey6(&["extract", "-f", "raw"], Some(&tsk)).stdout;
+
+    // Tamper line 02 in base16 -> inspect must fail and mention line 2 + CRC-24.
+    let mut lines: Vec<String> = b16.lines().map(ToString::to_string).collect();
+    let line2_idx = lines.iter().position(|l| l.starts_with("02:")).unwrap();
+    let mut l2 = lines[line2_idx].clone();
+    let repl = if &l2[4..5] == "0" { "1" } else { "0" };
+    l2.replace_range(4..5, repl);
+    lines[line2_idx] = l2;
+    let mutated_b16 = lines.join("\n");
+
+    let insp_b16 = run_paperkey6(&["inspect"], Some(mutated_b16.as_bytes()));
+    assert!(!insp_b16.status.success());
+    let stderr_b16 = String::from_utf8_lossy(&insp_b16.stderr);
+    assert!(stderr_b16.contains("line 2"), "stderr: {stderr_b16}");
+    assert!(stderr_b16.contains("CRC-24"), "stderr: {stderr_b16}");
+
+    // Tamper raw payload -> inspect must fail with SHA-256 checksum mismatch.
+    raw[20] ^= 0xFF;
+    let insp_raw = run_paperkey6(&["inspect"], Some(&raw));
+    assert!(!insp_raw.status.success());
+    let stderr_raw = String::from_utf8_lossy(&insp_raw.stderr);
+    assert!(
+        stderr_raw.contains("checksum mismatch"),
+        "stderr: {stderr_raw}"
+    );
+}
+
+#[test]
+fn cli_unencrypted_warning_banner_in_base16() {
+    let p_pub = make_v6_pub_body(27, &[0xAAu8; 32]);
+    let mut p_sec = p_pub;
+    p_sec.push(0); // S2K usage 0 = unencrypted
+    p_sec.extend_from_slice(&[0xBBu8; 32]);
+
+    let mut tsk = Vec::new();
+    encode_new_format_packet(TAG_SECRET_KEY, &p_sec, &mut tsk).unwrap();
+
+    // Must fail without --allow-unencrypted.
+    assert!(!run_paperkey6(&["extract"], Some(&tsk)).status.success());
+
+    // Must succeed with --allow-unencrypted and emit visible warning in both output & stderr.
+    let out = run_paperkey6(&["extract", "--allow-unencrypted"], Some(&tsk));
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("WARNING: CONTAINS UNENCRYPTED SECRET KEY MATERIAL"));
+    assert!(stderr.contains("UNENCRYPTED"));
+
+    // Encrypted key must NOT emit the unencrypted warning.
+    let p_pub2 = make_v6_pub_body(27, &[0xCCu8; 32]);
+    let mut p_enc = p_pub2;
+    p_enc.extend_from_slice(&make_aead_secret_tail(0xDD, 32));
+    let mut enc_tsk = Vec::new();
+    encode_new_format_packet(TAG_SECRET_KEY, &p_enc, &mut enc_tsk).unwrap();
+    let enc_out = run_paperkey6(&["extract"], Some(&enc_tsk));
+    assert!(enc_out.status.success());
+    assert!(!String::from_utf8_lossy(&enc_out.stdout).contains("UNENCRYPTED"));
+}

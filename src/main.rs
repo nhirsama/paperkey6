@@ -217,7 +217,11 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Subkeys:     {}", backup.subkeys.len());
                 for (idx, sk) in backup.subkeys.iter().enumerate() {
                     let prot = inspect_v6_secret_protection(&sk.secret)?;
-                    println!("  Subkey {}:  {}", idx + 1, format_fpr_grouped(&sk.fingerprint));
+                    println!(
+                        "  Subkey {}:  {}",
+                        idx + 1,
+                        format_fpr_grouped(&sk.fingerprint)
+                    );
                     println!("    Secret:  {} bytes | {}", sk.secret.len(), prot);
                 }
             }

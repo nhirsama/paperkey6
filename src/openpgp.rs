@@ -126,7 +126,14 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
     }
 
     match secret_tail[0] {
-        0 => Ok(SecretProtection::Unencrypted),
+        0 => {
+            if secret_tail.len() < 2 {
+                return Err(Error::InvalidPacket(
+                    "unencrypted v6 secret key packet has no secret key material".into(),
+                ));
+            }
+            Ok(SecretProtection::Unencrypted)
+        }
         253 => {
             // RFC 9580 Section 5.5.3 (v6 AEAD):
             // [0]=253, [1]=params_len, [2]=sym_alg, [3]=aead_alg, [4]=s2k_len, [5..5+s2k_len]=s2k
@@ -136,7 +143,7 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
                 ));
             }
             let params_len = secret_tail[1] as usize;
-            if secret_tail.len() < 2 + params_len {
+            if params_len < 3 || secret_tail.len() < 2 + params_len {
                 return Err(Error::InvalidPacket(
                     "truncated v6 AEAD secret key parameters block".into(),
                 ));
@@ -153,6 +160,11 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             if is_gnu_dummy_s2k(s2k_spec) {
                 return Ok(SecretProtection::GnuDummy);
             }
+            if secret_tail.len() <= 2 + params_len {
+                return Err(Error::InvalidPacket(
+                    "v6 AEAD secret key packet has no encrypted key material".into(),
+                ));
+            }
             Ok(SecretProtection::Aead {
                 sym_alg,
                 aead_alg,
@@ -168,7 +180,7 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
                 ));
             }
             let params_len = secret_tail[1] as usize;
-            if secret_tail.len() < 2 + params_len {
+            if params_len < 2 || secret_tail.len() < 2 + params_len {
                 return Err(Error::InvalidPacket(
                     "truncated v6 CFB secret key parameters block".into(),
                 ));
@@ -183,6 +195,11 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             let s2k_spec = &secret_tail[4..4 + s2k_len];
             if is_gnu_dummy_s2k(s2k_spec) {
                 return Ok(SecretProtection::GnuDummy);
+            }
+            if secret_tail.len() <= 2 + params_len {
+                return Err(Error::InvalidPacket(
+                    "v6 CFB secret key packet has no encrypted key material".into(),
+                ));
             }
             if secret_tail[0] == 254 {
                 Ok(SecretProtection::CfbSha1 {
@@ -314,6 +331,12 @@ pub fn parse_packets(data: &[u8]) -> Result<Vec<Packet<'_>>> {
             };
             (tag, false, len)
         };
+
+        if tag == 0 {
+            return Err(Error::InvalidPacket(format!(
+                "reserved packet tag 0 at offset {start}"
+            )));
+        }
 
         let end = pos.checked_add(body_len).ok_or_else(|| {
             Error::InvalidPacket(format!("packet length overflow at offset {start}"))
@@ -541,6 +564,12 @@ pub fn extract_from_tsk(
                 });
             }
             TAG_PUBLIC_SUBKEY => {
+                if !pkt.is_new_format {
+                    return Err(Error::InvalidPacket(
+                        "v6 Public-Subkey packet must use OpenPGP (new) packet header format"
+                            .into(),
+                    ));
+                }
                 // Validate version even for public-only subkeys so mixed v4/v6 anomalies surface.
                 let (pub_body, tail) = split_v6_key_body(pkt.tag, pkt.body)?;
                 if !tail.is_empty() {
@@ -681,6 +710,7 @@ pub fn restore_to_tsk(
     let mut out = Zeroizing::new(Vec::with_capacity(pubring_bytes.len() + 1024));
     let mut seen_primary = false;
     let mut primary_restored = false;
+    let mut seen_pubring_keys: HashSet<[u8; 32]> = HashSet::new();
     let mut matched_subkeys: HashSet<[u8; 32]> = HashSet::new();
     let mut unmatched_pubring_subkeys: Vec<[u8; 32]> = Vec::new();
 
@@ -709,6 +739,7 @@ pub fn restore_to_tsk(
                         pubring: format_fpr_compact(&fpr),
                     });
                 }
+                seen_pubring_keys.insert(fpr);
 
                 if let Some(sec) = &backup.primary_secret {
                     let mut body = Zeroizing::new(Vec::with_capacity(pub_body.len() + sec.len()));
@@ -746,6 +777,9 @@ pub fn restore_to_tsk(
                     ));
                 }
                 let fpr = v6_fingerprint(pub_body)?;
+                if !seen_pubring_keys.insert(fpr) {
+                    return Err(Error::DuplicateFingerprint(format_fpr_compact(&fpr)));
+                }
 
                 if let Some(sk) = backup.subkeys.iter().find(|s| s.fingerprint == fpr) {
                     let mut body =

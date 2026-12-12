@@ -15,6 +15,13 @@ pub fn decode_maybe_armored(input: &[u8]) -> Result<Vec<u8>> {
     if input.is_empty() {
         return Err(Error::InvalidPacket("input is empty".into()));
     }
+    // Handle UTF-8 BOM (EF BB BF) followed by ASCII text (e.g. Windows-saved armor files).
+    if let Some(after_bom) = input.strip_prefix(&[0xEF, 0xBB, 0xBF])
+        && !after_bom.is_empty()
+        && (after_bom[0] & 0x80) == 0
+    {
+        return decode_armor(after_bom);
+    }
     if (input[0] & 0x80) != 0 {
         return Ok(input.to_vec());
     }
@@ -23,8 +30,9 @@ pub fn decode_maybe_armored(input: &[u8]) -> Result<Vec<u8>> {
 
 /// Decode an RFC 9580 ASCII-armored OpenPGP block into raw binary packets.
 pub fn decode_armor(input: &[u8]) -> Result<Vec<u8>> {
-    let text = std::str::from_utf8(input)
-        .map_err(|_| Error::InvalidArmor("input is neither binary OpenPGP nor valid UTF-8".into()))?;
+    let text = std::str::from_utf8(input).map_err(|_| {
+        Error::InvalidArmor("input is neither binary OpenPGP nor valid UTF-8".into())
+    })?;
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
     let mut lines = text.lines();
@@ -66,7 +74,7 @@ pub fn decode_armor(input: &[u8]) -> Result<Vec<u8>> {
     let mut crc_line: Option<String> = None;
     let mut found_end = false;
 
-    for line in lines {
+    for line in &mut lines {
         let trimmed = line.trim();
         if trimmed == end_marker {
             found_end = true;
@@ -96,7 +104,16 @@ pub fn decode_armor(input: &[u8]) -> Result<Vec<u8>> {
     }
 
     if !found_end {
-        return Err(Error::InvalidArmor(format!("missing '{end_marker}' footer")));
+        return Err(Error::InvalidArmor(format!(
+            "missing '{end_marker}' footer"
+        )));
+    }
+
+    // Reject multiple concatenated ASCII Armor blocks so a second certificate is never silently dropped.
+    for remaining in lines {
+        if remaining.trim().starts_with("-----BEGIN PGP ") {
+            return Err(Error::MultipleCertificates);
+        }
     }
 
     let decoded = base64_decode(&b64_body)?;
@@ -110,9 +127,8 @@ pub fn decode_armor(input: &[u8]) -> Result<Vec<u8>> {
                 crc_bytes.len()
             )));
         }
-        let expected = ((crc_bytes[0] as u32) << 16)
-            | ((crc_bytes[1] as u32) << 8)
-            | (crc_bytes[2] as u32);
+        let expected =
+            ((crc_bytes[0] as u32) << 16) | ((crc_bytes[1] as u32) << 8) | (crc_bytes[2] as u32);
         let actual = crc24(&decoded);
         if expected != actual {
             return Err(Error::InvalidArmor(format!(

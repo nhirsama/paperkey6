@@ -171,7 +171,8 @@ impl Backup {
 
         let mut subkeys = Vec::with_capacity(subkey_count);
         for (idx, fpr) in subkey_fprs.into_iter().enumerate() {
-            let sec = read_secret_blob(data, &mut pos, payload_end, &format!("subkey {}", idx + 1))?;
+            let sec =
+                read_secret_blob(data, &mut pos, payload_end, &format!("subkey {}", idx + 1))?;
             subkeys.push(SubkeyBackup {
                 fingerprint: fpr,
                 secret: sec,
@@ -331,97 +332,210 @@ impl Backup {
     }
 }
 
-/// Decode a `base16` PK6 text document into the underlying `raw` binary payload, verifying
-/// sequential line numbers and every line's CRC-24 checksum.
-pub fn decode_base16_to_raw(text: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let mut raw = Zeroizing::new(Vec::new());
-    let mut expected_seq = 1usize;
+/// Returns true if `c` is whitespace or an invisible/transparent formatting character
+/// (spaces, tabs, CR, NBSP, full-width space, zero-width spaces/joiners, BOM, soft hyphen, bidi marks).
+fn is_transparent(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+        )
+}
 
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
+fn trim_transparent(s: &str) -> &str {
+    s.trim_matches(is_transparent)
+}
+
+/// Decode a `base16` PK6 text document into the underlying `raw` binary payload.
+///
+/// Supports three input styles seamlessly, ignoring all transparent/whitespace characters,
+/// blank lines, and `#` comment lines:
+/// 1. Numbered lines (`01: <hex> <crc24>`): validates sequential line numbers, joins wrapped
+///    continuation lines without `:`, validates per-line CRC-24, and reports errors by labeled
+///    line number.
+/// 2. Unnumbered lines with per-line CRC-24 (`<hex> <crc24>`): validates per-line CRC-24 and
+///    reports errors by the 1-based physical line number in the input text.
+/// 3. Unnumbered pure hex with arbitrary line breaks (no per-line CRC-24): concatenates all hex
+///    bytes for verification by the PK6 v1 64-bit SHA-256 header checksum, reporting syntax errors
+///    by physical input line number.
+pub fn decode_base16_to_raw(text: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let mut active_lines: Vec<(usize, &str)> = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let phys_line = idx + 1;
+        let trimmed = trim_transparent(raw_line);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-
-        let (seq_str, rest) = trimmed.split_once(':').ok_or_else(|| Error::Base16LineError {
-            line_number: expected_seq,
-            reason: "missing ':' after line number".into(),
-        })?;
-
-        let seq: usize = seq_str
-            .trim()
-            .parse()
-            .map_err(|_| Error::Base16LineError {
-                line_number: expected_seq,
-                reason: format!("invalid line number '{}'", seq_str.trim()),
-            })?;
-
-        if seq != expected_seq {
-            return Err(Error::Base16LineError {
-                line_number: expected_seq,
-                reason: format!(
-                    "expected line number {expected_seq}, found {seq} (missing, duplicate, or out-of-order line)"
-                ),
-            });
-        }
-
-        // Strip all whitespace from the hex body + trailing 6-hex-char CRC-24.
-        let hex_only: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
-        if hex_only.len() % 2 != 0 {
-            return Err(Error::Base16LineError {
-                line_number: seq,
-                reason: format!("odd number of hex digits ({})", hex_only.len()),
-            });
-        }
-        if hex_only.len() < 8 {
-            return Err(Error::Base16LineError {
-                line_number: seq,
-                reason: "line too short (must contain at least 1 data byte and 6-char CRC-24)"
-                    .into(),
-            });
-        }
-
-        let mut bytes = Vec::with_capacity(hex_only.len() / 2);
-        let hex_bytes = hex_only.as_bytes();
-        for pair in hex_bytes.chunks_exact(2) {
-            let hi = hex_nibble(pair[0]).ok_or_else(|| Error::Base16LineError {
-                line_number: seq,
-                reason: format!("invalid hex character '{}'", pair[0] as char),
-            })?;
-            let lo = hex_nibble(pair[1]).ok_or_else(|| Error::Base16LineError {
-                line_number: seq,
-                reason: format!("invalid hex character '{}'", pair[1] as char),
-            })?;
-            bytes.push((hi << 4) | lo);
-        }
-
-        let data_len = bytes.len() - 3;
-        let line_data = &bytes[..data_len];
-        let expected_crc = ((bytes[data_len] as u32) << 16)
-            | ((bytes[data_len + 1] as u32) << 8)
-            | (bytes[data_len + 2] as u32);
-        let actual_crc = crc24(line_data);
-        if expected_crc != actual_crc {
-            return Err(Error::Base16LineError {
-                line_number: seq,
-                reason: format!(
-                    "CRC-24 mismatch (expected {expected_crc:06X}, computed {actual_crc:06X})"
-                ),
-            });
-        }
-
-        raw.extend_from_slice(line_data);
-        expected_seq += 1;
+        active_lines.push((phys_line, trimmed));
     }
 
-    if raw.is_empty() {
+    if active_lines.is_empty() {
         return Err(Error::InvalidFormat(
             "no base16 data lines found in input".into(),
         ));
     }
 
+    // Mode 1: Numbered records (any active line contains ':').
+    if active_lines.iter().any(|(_, line)| line.contains(':')) {
+        return decode_numbered_base16(&active_lines);
+    }
+
+    // Modes 2 & 3: Unnumbered lines (no ':' anywhere).
+    // First validate hex characters on every physical line so errors pinpoint physical line numbers.
+    let mut hex_lines: Vec<(usize, String)> = Vec::with_capacity(active_lines.len());
+    for &(phys_line, line) in &active_lines {
+        let hex_only: String = line.chars().filter(|c| !is_transparent(*c)).collect();
+        if let Some(bad) = hex_only.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(Error::Base16LineError {
+                line_number: phys_line,
+                reason: format!("invalid hex character '{bad}'"),
+            });
+        }
+        hex_lines.push((phys_line, hex_only));
+    }
+
+    // Probe Mode 2 (unnumbered lines with per-line CRC-24).
+    let mut crc_ok_count = 0usize;
+    let mut first_crc_err: Option<(usize, String)> = None;
+    let mut mode2_raw = Zeroizing::new(Vec::new());
+
+    for (phys_line, hex_only) in &hex_lines {
+        match verify_hex_line_with_crc24(hex_only) {
+            Ok(line_data) => {
+                crc_ok_count += 1;
+                if first_crc_err.is_none() {
+                    mode2_raw.extend_from_slice(&line_data);
+                }
+            }
+            Err(reason) => {
+                if first_crc_err.is_none() {
+                    first_crc_err = Some((*phys_line, reason));
+                }
+            }
+        }
+    }
+
+    if crc_ok_count == hex_lines.len() {
+        // Mode 2: every line had a valid CRC-24.
+        return Ok(mode2_raw);
+    }
+
+    if crc_ok_count > 0 {
+        // At least one line matched a 24-bit CRC (random false-positive probability 2^-24):
+        // treat as Mode 2 and report the exact physical line that failed CRC-24.
+        let (phys_line, reason) = first_crc_err.expect("crc_ok_count < hex_lines.len()");
+        return Err(Error::Base16LineError {
+            line_number: phys_line,
+            reason,
+        });
+    }
+
+    // Mode 3 compatibility: pure hex stream with arbitrary line breaks (no per-line CRC-24).
+    let total_hex_len: usize = hex_lines.iter().map(|(_, h)| h.len()).sum();
+    if total_hex_len % 2 != 0 {
+        let last_phys = hex_lines.last().map_or(1, |(ln, _)| *ln);
+        return Err(Error::Base16LineError {
+            line_number: last_phys,
+            reason: format!("odd total number of hex digits ({total_hex_len})"),
+        });
+    }
+
+    let mut all_hex = String::with_capacity(total_hex_len);
+    for (_, h) in &hex_lines {
+        all_hex.push_str(h);
+    }
+    let raw = Zeroizing::new(decode_hex_pairs(&all_hex));
     Ok(raw)
+}
+
+fn decode_numbered_base16(active_lines: &[(usize, &str)]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut records: Vec<(usize, String)> = Vec::new();
+    let mut expected_seq = 1usize;
+
+    for &(phys_line, line) in active_lines {
+        if let Some((seq_str, rest)) = line.split_once(':') {
+            let seq_clean = trim_transparent(seq_str);
+            let seq: usize = seq_clean.parse().map_err(|_| Error::Base16LineError {
+                line_number: expected_seq,
+                reason: format!("invalid line number '{seq_clean}' (at input line {phys_line})"),
+            })?;
+            if seq != expected_seq {
+                return Err(Error::Base16LineError {
+                    line_number: expected_seq,
+                    reason: format!(
+                        "expected line number {expected_seq}, found {seq} (missing, duplicate, or out-of-order line)"
+                    ),
+                });
+            }
+            records.push((seq, rest.to_string()));
+            expected_seq += 1;
+        } else if let Some((_, prev_rest)) = records.last_mut() {
+            // Wrapped continuation line belonging to the previous numbered record.
+            prev_rest.push(' ');
+            prev_rest.push_str(line);
+        } else {
+            return Err(Error::Base16LineError {
+                line_number: phys_line,
+                reason: "missing ':' after line number".into(),
+            });
+        }
+    }
+
+    let mut raw = Zeroizing::new(Vec::new());
+    for (seq, rest) in records {
+        let hex_only: String = rest.chars().filter(|c| !is_transparent(*c)).collect();
+        if let Some(bad) = hex_only.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(Error::Base16LineError {
+                line_number: seq,
+                reason: format!("invalid hex character '{bad}'"),
+            });
+        }
+        let line_data =
+            verify_hex_line_with_crc24(&hex_only).map_err(|reason| Error::Base16LineError {
+                line_number: seq,
+                reason,
+            })?;
+        raw.extend_from_slice(&line_data);
+    }
+
+    Ok(raw)
+}
+
+fn verify_hex_line_with_crc24(hex_only: &str) -> std::result::Result<Vec<u8>, String> {
+    if hex_only.len() % 2 != 0 {
+        return Err(format!("odd number of hex digits ({})", hex_only.len()));
+    }
+    if hex_only.len() < 8 {
+        return Err("line too short (must contain at least 1 data byte and 6-char CRC-24)".into());
+    }
+
+    let bytes = decode_hex_pairs(hex_only);
+    let data_len = bytes.len() - 3;
+    let line_data = &bytes[..data_len];
+    let expected_crc = ((bytes[data_len] as u32) << 16)
+        | ((bytes[data_len + 1] as u32) << 8)
+        | (bytes[data_len + 2] as u32);
+    let actual_crc = crc24(line_data);
+    if expected_crc != actual_crc {
+        return Err(format!(
+            "CRC-24 mismatch (expected {expected_crc:06X}, computed {actual_crc:06X})"
+        ));
+    }
+    Ok(line_data.to_vec())
+}
+
+fn decode_hex_pairs(hex_only: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(hex_only.len() / 2);
+    for pair in hex_only.as_bytes().chunks_exact(2) {
+        let hi = hex_nibble(pair[0]).expect("validated ASCII hex");
+        let lo = hex_nibble(pair[1]).expect("validated ASCII hex");
+        bytes.push((hi << 4) | lo);
+    }
+    bytes
 }
 
 /// Automatically detect whether `input` is `raw` PK6 binary or `base16` PK6 text and decode it.
@@ -430,8 +544,9 @@ pub fn decode_auto(input: &[u8]) -> Result<(Backup, BackupFormat)> {
         let backup = Backup::decode_raw(input)?;
         return Ok((backup, BackupFormat::Raw));
     }
-    let text = std::str::from_utf8(input)
-        .map_err(|_| Error::InvalidFormat("input is neither PK6 raw binary nor valid UTF-8 base16".into()))?;
+    let text = std::str::from_utf8(input).map_err(|_| {
+        Error::InvalidFormat("input is neither PK6 raw binary nor valid UTF-8 base16".into())
+    })?;
     let raw = decode_base16_to_raw(text)?;
     let backup = Backup::decode_raw(&raw)?;
     Ok((backup, BackupFormat::Base16))
@@ -602,10 +717,7 @@ mod tests {
             .map(|l| format!("{l}\n"))
             .collect();
         let err = decode_base16_to_raw(&dropped).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::Base16LineError { line_number: 3, .. }
-        ));
+        assert!(matches!(err, Error::Base16LineError { line_number: 3, .. }));
     }
 
     #[test]

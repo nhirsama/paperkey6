@@ -7,40 +7,21 @@ pub enum Error {
     Io(std::io::Error),
     InvalidArmor(String),
     InvalidPacket(String),
-    UnsupportedKeyVersion {
-        tag: u8,
-        version: u8,
-    },
+    UnsupportedKeyVersion { tag: u8, version: u8 },
     MultipleCertificates,
     NoSecretKeys,
-    UnencryptedSecretKey {
-        fingerprint: String,
-    },
-    SecretTooLarge {
-        fingerprint: String,
-        len: usize,
-    },
+    UnencryptedSecretKey { fingerprint: String },
+    SecretTooLarge { fingerprint: String, len: usize },
     TooManySubkeys(usize),
     DuplicateFingerprint(String),
     KeyNotFound(String),
     AmbiguousKeyFilter(String),
     InvalidKeyFilter(String),
     InvalidFormat(String),
-    Base16LineError {
-        line_number: usize,
-        reason: String,
-    },
-    ChecksumMismatch {
-        expected: [u8; 8],
-        actual: [u8; 8],
-    },
-    PrimaryFingerprintMismatch {
-        backup: String,
-        pubring: String,
-    },
-    MissingSubkeyInPubring {
-        fingerprint: String,
-    },
+    Base16LineError { line_number: usize, reason: String },
+    ChecksumMismatch { expected: [u8; 8], actual: [u8; 8] },
+    PrimaryFingerprintMismatch { backup: String, pubring: String },
+    MissingSubkeyInPubring { fingerprint: String },
 }
 
 impl fmt::Display for Error {

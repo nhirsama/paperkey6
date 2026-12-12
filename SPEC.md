@@ -86,16 +86,25 @@ Concatenating the data bytes from every data line in order produces the **exact 
 
 ### Line Syntax
 
-- Blank lines and lines whose first non-whitespace character is `#` are comments and MUST be ignored by decoders.
-- Every data line has the form:
+- Blank lines and lines whose first non-transparent character is `#` are comments and MUST be ignored by decoders.
+- All Unicode whitespace and invisible/transparent formatting characters (spaces, tabs, CR, NBSP, full-width spaces, zero-width spaces/joiners, BOM, soft hyphens) MUST be ignored by decoders.
+- When emitted, every data line has the form:
 
 ```text
 <line_number>: <hex_bytes>  <crc24>
 ```
 
 - `<line_number>` is a 1-based sequential decimal integer (`1, 2, 3, ...`, zero-padded to at least 2 digits when emitted, e.g., `01:`).
-- `<hex_bytes>` is one or more bytes encoded in hexadecimal (`0-9`, `A-F`), grouped into 2-byte (`XXXX`) clusters separated by spaces, up to 16 bytes per line. Decoders MUST accept both upper- and lowercase hex and ignore arbitrary whitespace between hex characters.
+- `<hex_bytes>` is one or more bytes encoded in hexadecimal (`0-9`, `A-F`), grouped into 2-byte (`XXXX`) clusters separated by spaces, up to 16 bytes per line.
 - `<crc24>` is the 6-hex-character OpenPGP CRC-24 (RFC 9580 §6.1: polynomial `0x1864CFB`, initial value `0xB704CE`) computed over **that line's raw data bytes only**.
+
+### Decoder Input Tolerance
+
+To make manual transcription and OCR recovery ergonomic without sacrificing integrity, decoders SHOULD accept three input styles automatically:
+
+1. **Unnumbered lines with per-line CRC-24** (`<hex_bytes> <crc24>`, no `<line_number>:`): verifies each line's CRC-24 and reports errors using the **1-based physical line number** in the input text.
+2. **Numbered lines** (`<line_number>: <hex_bytes> <crc24>`): verifies sequential line numbers, joins wrapped continuation lines that lack `:`, verifies each record's CRC-24, and reports errors by the **labeled line number**.
+3. **Unnumbered pure hex** (no `<line_number>:` and no per-line CRC-24, arbitrary line breaks): concatenates all hex digits across non-comment lines and verifies integrity via the 64-bit SHA-256 checksum in `raw[8..16]`.
 
 ### Global 16-Byte Alignment (Emitter Convention)
 

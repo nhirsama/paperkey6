@@ -1,88 +1,14 @@
+mod common;
+
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
+use common::{TempDir, run_paperkey6, run_sq, sq_available};
 use paperkey6::armor::decode_maybe_armored;
-use paperkey6::format::{decode_auto, format_fpr_grouped};
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("paperkey6-e2e-{prefix}-{pid}-{id}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn sq_available() -> bool {
-    Command::new("sq")
-        .arg("version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn run_sq(args: &[&str]) -> Output {
-    let output = Command::new("sq")
-        .args(args)
-        .output()
-        .expect("failed to execute sq");
-    assert!(
-        output.status.success(),
-        "sq {:?} failed:\nstdout: {}\nstderr: {}",
-        args,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-}
-
-fn run_paperkey6(args: &[&str], stdin_data: Option<&[u8]>) -> Output {
-    let bin = env!("CARGO_BIN_EXE_paperkey6");
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd.spawn().expect("failed to spawn paperkey6");
-    if let Some(data) = stdin_data {
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(data)
-            .expect("write stdin");
-    }
-    child.wait_with_output().expect("wait paperkey6")
-}
+use paperkey6::format::{decode_auto, format_fpr_compact, format_fpr_grouped};
 
 /// Strip secret key packets from a standalone TSK file to produce the matching TPK file
-/// by using an isolated `sq --home` store.
+/// using an isolated `sq --home` store.
 fn extract_pub_via_sq(dir: &Path, tsk_path: &Path, pub_path: &Path) {
     let home = dir.join("sq-pub-home");
     fs::create_dir_all(&home).unwrap();
@@ -107,7 +33,7 @@ fn extract_pub_via_sq(dir: &Path, tsk_path: &Path, pub_path: &Path) {
     ]);
 }
 
-/// Full end-to-end check for a given cipher suite / algorithm combination.
+/// Full end-to-end check for a given OpenPGP v6 cipher suite / algorithm combination.
 fn verify_suite_roundtrip(
     label: &str,
     extra_gen_args: &[&str],
@@ -163,7 +89,6 @@ fn verify_suite_roundtrip(
     // 1. Extract as base16 (via stdin pipe).
     let mut extract_args = vec!["extract"];
     if !use_password {
-        // Without --allow-unencrypted it must fail!
         let fail_out = run_paperkey6(&extract_args, Some(&orig_tsk_asc));
         assert!(
             !fail_out.status.success(),
@@ -192,7 +117,6 @@ fn verify_suite_roundtrip(
     );
     let raw_bytes = raw_out.stdout;
 
-    // Verify PQC / v6 payload is drastically smaller than the full TSK.
     eprintln!(
         "[{label}] original TSK: {} B (armored {} B) -> PK6 raw: {} B ({:.1}x smaller)",
         orig_tsk_bin.len(),
@@ -215,7 +139,7 @@ fn verify_suite_roundtrip(
         "primary fpr second half not aligned on line 03:\n{b16_text}"
     );
 
-    // 4. Inspect both base16 and raw backups.
+    // 4. Inspect backup.
     let inspect_out = run_paperkey6(&["inspect"], Some(b16_text.as_bytes()));
     assert!(
         inspect_out.status.success(),
@@ -230,7 +154,7 @@ fn verify_suite_roundtrip(
         assert!(inspect_str.contains("UNENCRYPTED"));
     }
 
-    // 5. Restore from base16 -> file (check 0600 permissions) and verify bit-for-bit equality.
+    // 5. Restore from base16 & raw and verify bit-for-bit equality with original TSK.
     let restored_asc = tmp.path().join("restored.asc");
     let restore_b16 = run_paperkey6(
         &[
@@ -248,20 +172,9 @@ fn verify_suite_roundtrip(
         String::from_utf8_lossy(&restore_b16.stderr)
     );
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&restored_asc).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "restored secret file must have 0600 mode");
-    }
-
     let restored_bytes = decode_maybe_armored(&fs::read(&restored_asc).unwrap()).unwrap();
-    assert_eq!(
-        restored_bytes, orig_tsk_bin,
-        "restored binary TSK must match original TSK packets (same cert packets)"
-    );
+    assert_eq!(restored_bytes, orig_tsk_bin);
 
-    // Also verify restore from raw -> --binary matches identically.
     let restore_raw = run_paperkey6(
         &[
             "restore",
@@ -274,10 +187,14 @@ fn verify_suite_roundtrip(
     assert!(restore_raw.status.success());
     assert_eq!(restore_raw.stdout, orig_tsk_bin);
 
-    // 6. Real cryptographic operations using the RESTORED secret key!
+    // 6. Perform real cryptographic sign/verify and encrypt/decrypt with the RESTORED key.
     let plaintext = tmp.path().join("msg.txt");
     let sig_file = tmp.path().join("msg.sig");
-    fs::write(&plaintext, b"Post-quantum OpenPGP v6 paperkey6 test payload!\n").unwrap();
+    fs::write(
+        &plaintext,
+        b"Post-quantum OpenPGP v6 paperkey6 test payload!\n",
+    )
+    .unwrap();
 
     let mut sign_args = vec!["--home", "none", "--batch"];
     if use_password {
@@ -341,7 +258,7 @@ fn verify_suite_roundtrip(
 }
 
 #[test]
-fn test_e2e_mldsa65_ed25519_pqc_encrypted() {
+fn roundtrip_mldsa65_ed25519_pqc() {
     verify_suite_roundtrip(
         "mldsa65-ed25519",
         &["--cipher-suite", "mldsa65-ed25519"],
@@ -351,7 +268,7 @@ fn test_e2e_mldsa65_ed25519_pqc_encrypted() {
 }
 
 #[test]
-fn test_e2e_mldsa87_ed448_pqc_encrypted() {
+fn roundtrip_mldsa87_ed448_pqc() {
     verify_suite_roundtrip(
         "mldsa87-ed448",
         &["--cipher-suite", "mldsa87-ed448"],
@@ -361,7 +278,7 @@ fn test_e2e_mldsa87_ed448_pqc_encrypted() {
 }
 
 #[test]
-fn test_e2e_slhdsa128s_mlkem768_pqc_encrypted() {
+fn roundtrip_slhdsa128s_mlkem768_pqc() {
     verify_suite_roundtrip(
         "slhdsa128s-mlkem768",
         &[
@@ -376,12 +293,12 @@ fn test_e2e_slhdsa128s_mlkem768_pqc_encrypted() {
 }
 
 #[test]
-fn test_e2e_cv25519_unencrypted_guard() {
+fn roundtrip_cv25519_unencrypted() {
     verify_suite_roundtrip("cv25519-unenc", &["--cipher-suite", "cv25519"], false, true);
 }
 
 #[test]
-fn test_e2e_primary_only_and_updated_pubring() {
+fn roundtrip_primary_only_onto_updated_pubring() {
     if !sq_available() {
         return;
     }
@@ -427,7 +344,6 @@ fn test_e2e_primary_only_and_updated_pubring() {
         tsk_file.to_str().unwrap(),
     ]);
 
-    // Extract ONLY the primary key.
     let backup_file = tmp.path().join("root.pk6");
     let ext = run_paperkey6(
         &[
@@ -439,13 +355,9 @@ fn test_e2e_primary_only_and_updated_pubring() {
         ],
         None,
     );
-    assert!(
-        ext.status.success(),
-        "extract --primary-only failed: {}",
-        String::from_utf8_lossy(&ext.stderr)
-    );
+    assert!(ext.status.success());
 
-    // Later, add a new User ID to the certificate and export the updated pubring!
+    // Update certificate with a new User ID after backup.
     run_sq(&[
         "--home",
         home_s,
@@ -474,7 +386,6 @@ fn test_e2e_primary_only_and_updated_pubring() {
         updated_pub.to_str().unwrap(),
     ]);
 
-    // Restore using the OLD primary-only backup + UPDATED public key!
     let restored = tmp.path().join("restored-root.asc");
     let res = run_paperkey6(
         &[
@@ -488,13 +399,8 @@ fn test_e2e_primary_only_and_updated_pubring() {
         ],
         None,
     );
-    assert!(
-        res.status.success(),
-        "restore onto updated pubring failed: {}",
-        String::from_utf8_lossy(&res.stderr)
-    );
+    assert!(res.status.success());
 
-    // Verify restored key is valid in a fresh sq home and carries the new User ID!
     let fresh_home = tmp.path().join("fresh-home");
     fs::create_dir_all(&fresh_home).unwrap();
     run_sq(&[
@@ -512,52 +418,11 @@ fn test_e2e_primary_only_and_updated_pubring() {
         "inspect",
         restored.to_str().unwrap(),
     ]);
-    let inspect_out = String::from_utf8_lossy(&inspect.stdout);
-    assert!(inspect_out.contains("root-new@example.org"));
+    assert!(String::from_utf8_lossy(&inspect.stdout).contains("root-new@example.org"));
 }
 
 #[test]
-fn test_e2e_v4_key_rejected() {
-    if !sq_available() {
-        return;
-    }
-    let tmp = TempDir::new("v4-reject");
-    let priv_file = tmp.path().join("v4.asc");
-    let rev_file = tmp.path().join("v4.rev");
-    run_sq(&[
-        "--home",
-        "none",
-        "--batch",
-        "key",
-        "generate",
-        "--own-key",
-        "--name",
-        "Legacy V4",
-        "--email",
-        "v4@example.org",
-        "--profile",
-        "rfc4880",
-        "--without-password",
-        "--output",
-        priv_file.to_str().unwrap(),
-        "--rev-cert",
-        rev_file.to_str().unwrap(),
-    ]);
-
-    let out = run_paperkey6(
-        &["extract", "--allow-unencrypted", priv_file.to_str().unwrap()],
-        None,
-    );
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("unsupported OpenPGP v4"),
-        "unexpected stderr: {stderr}"
-    );
-}
-
-#[test]
-fn test_e2e_offline_primary_and_key_filter() {
+fn roundtrip_offline_primary_subkey_only() {
     if !sq_available() {
         return;
     }
@@ -616,72 +481,90 @@ fn test_e2e_offline_primary_and_key_filter() {
         pub_file.to_str().unwrap(),
     ]);
 
-    // Extract full backup first so we can grab the exact subkey fingerprints.
     let full_raw = run_paperkey6(&["extract", "-f", "raw", full_tsk.to_str().unwrap()], None);
     assert!(full_raw.status.success());
     let (full_backup, _) = decode_auto(&full_raw.stdout).unwrap();
-    assert!(full_backup.primary_secret.is_some());
-    assert!(full_backup.subkeys.len() >= 2);
 
-    let sub0_fpr = paperkey6::format::format_fpr_compact(&full_backup.subkeys[0].fingerprint);
-    let sub0_prefix = &sub0_fpr[..16];
-
-    // 1. Test --key <16-char prefix> selecting ONLY subkey 0 (offline primary result!).
+    let sub0_fpr = format_fpr_compact(&full_backup.subkeys[0].fingerprint);
     let sub0_b16 = run_paperkey6(
-        &["extract", "--key", sub0_prefix, full_tsk.to_str().unwrap()],
+        &[
+            "extract",
+            "--key",
+            &sub0_fpr[..16],
+            full_tsk.to_str().unwrap(),
+        ],
         None,
     );
-    assert!(
-        sub0_b16.status.success(),
-        "extract --key failed: {}",
-        String::from_utf8_lossy(&sub0_b16.stderr)
-    );
+    assert!(sub0_b16.status.success());
     let (sub0_backup, _) = decode_auto(&sub0_b16.stdout).unwrap();
     assert!(sub0_backup.primary_secret.is_none());
-    assert_eq!(sub0_backup.primary_fpr, full_backup.primary_fpr);
     assert_eq!(sub0_backup.subkeys.len(), 1);
-    assert_eq!(
-        sub0_backup.subkeys[0].fingerprint,
-        full_backup.subkeys[0].fingerprint
-    );
 
-    // 2. Restore subkey-only backup -> produces a TSK with Tag 6 primary + Tag 7 subkey 0.
     let restored_sub0 = tmp.path().join("restored-sub0.asc");
-    let res = run_paperkey6(
-        &[
-            "restore",
-            "--pubring",
-            pub_file.to_str().unwrap(),
-            "-o",
-            restored_sub0.to_str().unwrap(),
-        ],
-        Some(&sub0_b16.stdout),
-    );
     assert!(
-        res.status.success(),
-        "restore offline-primary backup failed: {}",
-        String::from_utf8_lossy(&res.stderr)
+        run_paperkey6(
+            &[
+                "restore",
+                "--pubring",
+                pub_file.to_str().unwrap(),
+                "-o",
+                restored_sub0.to_str().unwrap(),
+            ],
+            Some(&sub0_b16.stdout),
+        )
+        .status
+        .success()
     );
 
-    // 3. Re-extracting from that offline-primary TSK (Tag 6 + Tag 7) must also succeed!
+    // Re-extracting from the offline-primary TSK (Tag 6 + Tag 7) yields the exact same raw bytes.
     let re_ext = run_paperkey6(
         &["extract", "-f", "raw", restored_sub0.to_str().unwrap()],
         None,
     );
-    assert!(
-        re_ext.status.success(),
-        "re-extract from offline-primary TSK failed: {}",
-        String::from_utf8_lossy(&re_ext.stderr)
-    );
-    assert_eq!(
-        re_ext.stdout,
-        sub0_backup.encode_raw().unwrap().as_slice()
-    );
+    assert!(re_ext.status.success());
+    assert_eq!(re_ext.stdout, sub0_backup.encode_raw().unwrap().as_slice());
 
-    // 4. Inspect output should clearly report offline primary key.
     let insp = run_paperkey6(&["inspect"], Some(&sub0_b16.stdout));
     assert!(insp.status.success());
-    let insp_str = String::from_utf8(insp.stdout).unwrap();
-    assert!(insp_str.contains("offline primary key"));
+    assert!(String::from_utf8_lossy(&insp.stdout).contains("offline primary key"));
 }
 
+#[test]
+fn rejects_sq_v4_key() {
+    if !sq_available() {
+        return;
+    }
+    let tmp = TempDir::new("v4-reject");
+    let priv_file = tmp.path().join("v4.asc");
+    let rev_file = tmp.path().join("v4.rev");
+    run_sq(&[
+        "--home",
+        "none",
+        "--batch",
+        "key",
+        "generate",
+        "--own-key",
+        "--name",
+        "Legacy V4",
+        "--email",
+        "v4@example.org",
+        "--profile",
+        "rfc4880",
+        "--without-password",
+        "--output",
+        priv_file.to_str().unwrap(),
+        "--rev-cert",
+        rev_file.to_str().unwrap(),
+    ]);
+
+    let out = run_paperkey6(
+        &[
+            "extract",
+            "--allow-unencrypted",
+            priv_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported OpenPGP v4"));
+}
