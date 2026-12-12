@@ -4,7 +4,7 @@ use std::fs;
 
 use common::{
     TempDir, make_aead_secret_tail, make_cfb_secret_tail, make_synthetic_keypair, make_v6_pub_body,
-    run_paperkey6,
+    make_v6_sig_body, run_paperkey6,
 };
 use paperkey6::armor::{ARMOR_PRIVATE_KEY, ARMOR_PUBLIC_KEY, decode_maybe_armored, encode_armor};
 use paperkey6::format::{Backup, SubkeyBackup, decode_auto, format_fpr_compact};
@@ -171,8 +171,10 @@ fn cli_restore_rejects_wrong_pubring_tsk_pubring_missing_and_duplicate_subkey() 
 
     // 4. Pubring with a duplicate subkey must fail.
     let s1_pub = make_v6_pub_body(35, &[0x20u8; 64]);
+    let bind_sig = make_v6_sig_body(0x18, 32);
     let mut dup_tpk = tpk.clone();
     encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s1_pub, &mut dup_tpk).unwrap();
+    encode_new_format_packet(2, &bind_sig, &mut dup_tpk).unwrap();
     let dup_pub_file = tmp.path().join("dup-pub.pgp");
     fs::write(&dup_pub_file, &dup_tpk).unwrap();
     let err_dup = run_paperkey6(
@@ -329,8 +331,10 @@ fn cli_rejects_forbidden_v6_s2k_usage_255_across_extract_inspect_restore() {
     bad_sec_255[0] = 255;
 
     let mut tpk = Vec::new();
+    let bind_sig = make_v6_sig_body(0x18, 32);
     encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut tpk).unwrap();
     encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s_pub, &mut tpk).unwrap();
+    encode_new_format_packet(2, &bind_sig, &mut tpk).unwrap();
     let pub_file = tmp.path().join("pub.pgp");
     fs::write(&pub_file, &tpk).unwrap();
 
@@ -402,4 +406,98 @@ fn cli_rejects_forbidden_v6_s2k_usage_255_across_extract_inspect_restore() {
             );
         }
     }
+}
+
+#[test]
+fn cli_refuses_to_overwrite_existing_output_files() {
+    let tmp = TempDir::new("cli-no-clobber");
+    let (tsk, tpk) = make_synthetic_keypair();
+    let pub_file = tmp.path().join("pub.pgp");
+    fs::write(&pub_file, &tpk).unwrap();
+
+    let existing_backup = tmp.path().join("existing-backup.txt");
+    let existing_secret = tmp.path().join("existing-secret.asc");
+    fs::write(&existing_backup, b"sentinel-backup").unwrap();
+    fs::write(&existing_secret, b"sentinel-secret").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&existing_backup, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&existing_secret, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // extract -o must fail if target already exists and leave it untouched.
+    let ext = run_paperkey6(
+        &["extract", "-o", existing_backup.to_str().unwrap()],
+        Some(&tsk),
+    );
+    assert!(!ext.status.success());
+    assert_eq!(fs::read(&existing_backup).unwrap(), b"sentinel-backup");
+
+    // restore -o must fail if target already exists and leave it untouched.
+    let raw_backup = run_paperkey6(&["extract", "-f", "raw"], Some(&tsk)).stdout;
+    let res = run_paperkey6(
+        &[
+            "restore",
+            "--pubring",
+            pub_file.to_str().unwrap(),
+            "-o",
+            existing_secret.to_str().unwrap(),
+        ],
+        Some(&raw_backup),
+    );
+    assert!(!res.status.success());
+    assert_eq!(fs::read(&existing_secret).unwrap(), b"sentinel-secret");
+}
+
+#[test]
+fn cli_restore_warns_on_stderr_for_unencrypted_secret_material() {
+    let tmp = TempDir::new("cli-restore-unenc-warn");
+    let p_pub = make_v6_pub_body(27, &[0xAAu8; 32]);
+    let mut p_sec = p_pub.clone();
+    p_sec.push(0); // S2K usage 0 = unencrypted
+    p_sec.extend_from_slice(&[0xBBu8; 32]);
+
+    let mut tsk = Vec::new();
+    encode_new_format_packet(TAG_SECRET_KEY, &p_sec, &mut tsk).unwrap();
+    let mut tpk = Vec::new();
+    encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut tpk).unwrap();
+
+    let pub_file = tmp.path().join("pub.pgp");
+    fs::write(&pub_file, &tpk).unwrap();
+
+    // Extract raw unencrypted backup (simulating raw pipe or hand-crafted backup).
+    let raw_out = run_paperkey6(&["extract", "--allow-unencrypted", "-f", "raw"], Some(&tsk));
+    assert!(raw_out.status.success());
+
+    // Restore to stdout: stderr MUST warn about UNENCRYPTED, while stdout remains clean OpenPGP.
+    let res = run_paperkey6(
+        &[
+            "restore",
+            "--pubring",
+            pub_file.to_str().unwrap(),
+            "--binary",
+        ],
+        Some(&raw_out.stdout),
+    );
+    assert!(res.status.success());
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("UNENCRYPTED"),
+        "expected UNENCRYPTED warning on stderr, got: {stderr}"
+    );
+    assert_eq!(res.stdout, tsk);
+
+    // Encrypted backup restore MUST NOT emit the unencrypted warning.
+    let (enc_tsk, enc_tpk) = make_synthetic_keypair();
+    let enc_pub_file = tmp.path().join("enc-pub.pgp");
+    fs::write(&enc_pub_file, &enc_tpk).unwrap();
+    let enc_raw = run_paperkey6(&["extract", "-f", "raw"], Some(&enc_tsk)).stdout;
+    let enc_res = run_paperkey6(
+        &["restore", "--pubring", enc_pub_file.to_str().unwrap()],
+        Some(&enc_raw),
+    );
+    assert!(enc_res.status.success());
+    assert!(!String::from_utf8_lossy(&enc_res.stderr).contains("UNENCRYPTED"));
 }

@@ -153,8 +153,10 @@ To reconstruct an OpenPGP v6 Transferable Secret Key from a decoded PK6 v1 `raw`
      - Verify `body[0] == 6` and compute `fpr = SHA-256(0x9B || u32_be(len(body)) || body)`.
      - If `fpr` matches `subkey_fpr[i]`: emit a new-format Tag `7` (`0xC7`) packet with body `body || subkey_sec[i]`.
      - Otherwise: emit the original Tag `14` packet unchanged.
-   - **All other packets** (Signatures, User IDs, User Attributes, etc.): emit unchanged.
-4. Verify that every `subkey_fpr[i]` in the backup was matched.
+   - **Certificate auxiliary packets** (Tag `2` Signature, Tag `13` User ID, Tag `17` User Attribute): emit unchanged.
+   - **Ignorable packets** (Tag `10` Marker, Tag `12` local Trust, Tag `21` Padding, and unknown non-critical tags `40..=63`): ignore and omit from output.
+   - **Unknown critical / non-certificate packets** (remaining tags `0..=39`): reject.
+4. Verify that every `subkey_fpr[i]` in the backup was matched. Because PK6 restoration operates at the packet level without verifying cryptographic signatures, always validate the reconstructed key with a full OpenPGP implementation (such as `sq`).
 
 ### Minimal Recovery Reference (Python 3 Pseudocode)
 

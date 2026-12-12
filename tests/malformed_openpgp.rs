@@ -2,7 +2,7 @@ mod common;
 
 use common::{
     make_aead_secret_tail, make_cfb_secret_tail, make_gnu_dummy_secret_tail,
-    make_synthetic_keypair, make_v6_pub_body,
+    make_synthetic_keypair, make_v6_pub_body, make_v6_sig_body,
 };
 use paperkey6::armor::{
     ARMOR_PRIVATE_KEY, ARMOR_PUBLIC_KEY, base64_decode, base64_encode, decode_armor,
@@ -86,30 +86,50 @@ fn reject_partial_body_length_on_key_packets() {
 }
 
 #[test]
-fn reject_legacy_header_on_v6_key_packets() {
-    let pub_body = make_v6_pub_body(27, &[0x11u8; 32]);
-    let mut sec_body = pub_body.clone();
-    sec_body.extend_from_slice(&make_aead_secret_tail(0x22, 32));
+fn accept_legacy_definite_header_on_v6_key_packets_and_emit_new_format() {
+    let p_pub = make_v6_pub_body(27, &[0x11u8; 32]);
+    let s_pub = make_v6_pub_body(25, &[0x22u8; 32]);
+    let p_sec = make_aead_secret_tail(0x33, 32);
+    let s_sec = make_aead_secret_tail(0x44, 32);
 
-    // Legacy header for Tag 5: 10_0101_00 = 0x94 (1-byte length).
-    let mut legacy_tsk = vec![0x94, sec_body.len() as u8];
-    legacy_tsk.extend_from_slice(&sec_body);
+    let mut p_full = p_pub.clone();
+    p_full.extend_from_slice(&p_sec);
+    let mut s_full = s_pub.clone();
+    s_full.extend_from_slice(&s_sec);
 
-    let err = extract_from_tsk(&legacy_tsk, &ExtractOptions::default()).unwrap_err();
-    assert!(matches!(err, Error::InvalidPacket(_)));
+    // Legacy definite-length headers: Tag 5 = 0x94 (1B len), Tag 7 = 0x9C (1B len), plus binding sig.
+    let bind_sig = make_v6_sig_body(0x18, 32);
+    let mut legacy_tsk = Vec::new();
+    legacy_tsk.push(0x94);
+    legacy_tsk.push(p_full.len() as u8);
+    legacy_tsk.extend_from_slice(&p_full);
+    legacy_tsk.push(0x9C);
+    legacy_tsk.push(s_full.len() as u8);
+    legacy_tsk.extend_from_slice(&s_full);
+    encode_new_format_packet(2, &bind_sig, &mut legacy_tsk).unwrap();
 
-    // Legacy header on Tag 14 (Public-Subkey) after a valid v6 primary key.
-    let mut valid_primary = Vec::new();
-    encode_new_format_packet(TAG_SECRET_KEY, &sec_body, &mut valid_primary).unwrap();
-    // Legacy header for Tag 14: 10_1110_00 = 0xB8 (1-byte length).
-    valid_primary.push(0xB8);
-    valid_primary.push(pub_body.len() as u8);
-    valid_primary.extend_from_slice(&pub_body);
+    let (backup, _) = extract_from_tsk(&legacy_tsk, &ExtractOptions::default()).unwrap();
+    assert!(backup.primary_secret.is_some());
+    assert_eq!(backup.subkeys.len(), 1);
 
-    assert!(matches!(
-        extract_from_tsk(&valid_primary, &ExtractOptions::default()),
-        Err(Error::InvalidPacket(_))
-    ));
+    // Legacy definite-length pubring: Tag 6 = 0x98 (1B len), Tag 14 = 0xB8 (1B len), plus binding sig.
+    let mut legacy_tpk = Vec::new();
+    legacy_tpk.push(0x98);
+    legacy_tpk.push(p_pub.len() as u8);
+    legacy_tpk.extend_from_slice(&p_pub);
+    legacy_tpk.push(0xB8);
+    legacy_tpk.push(s_pub.len() as u8);
+    legacy_tpk.extend_from_slice(&s_pub);
+    encode_new_format_packet(2, &bind_sig, &mut legacy_tpk).unwrap();
+
+    let (restored, _) = restore_to_tsk(&legacy_tpk, &backup).unwrap();
+    let restored_pkts = parse_packets(&restored).unwrap();
+    assert_eq!(restored_pkts.len(), 3);
+    assert_eq!(restored_pkts[0].tag, TAG_SECRET_KEY);
+    assert!(restored_pkts[0].is_new_format);
+    assert_eq!(restored_pkts[1].tag, TAG_SECRET_SUBKEY);
+    assert!(restored_pkts[1].is_new_format);
+    assert_eq!(restored_pkts[2].tag, 2);
 }
 
 #[test]
@@ -236,6 +256,312 @@ fn reject_malformed_s2k_and_empty_secret_tails() {
 }
 
 #[test]
+fn validate_argon2_and_known_s2k_constraints_per_rfc9580() {
+    // Helper to build a v6 AEAD (usage 253, AES-256 + OCB 15B nonce) secret tail with custom s2k_spec.
+    let make_aead_with_s2k = |s2k: &[u8]| {
+        let params_len = (3 + s2k.len() + 15) as u8;
+        let mut out = vec![253, params_len, 9, 2, s2k.len() as u8];
+        out.extend_from_slice(s2k);
+        out.extend_from_slice(&[0x22u8; 15]); // OCB nonce
+        out.extend_from_slice(&[0xAAu8; 32 + 16]); // ciphertext + 16B tag
+        out
+    };
+
+    // Helper to build a v6 CFB (usage 254, AES-256 16B IV) secret tail with custom s2k_spec.
+    let make_cfb_with_s2k = |s2k: &[u8]| {
+        let params_len = (2 + s2k.len() + 16) as u8;
+        let mut out = vec![254, params_len, 9, s2k.len() as u8];
+        out.extend_from_slice(s2k);
+        out.extend_from_slice(&[0x33u8; 16]); // AES IV
+        out.extend_from_slice(&[0xBBu8; 32 + 20]); // ciphertext + 20B SHA-1
+        out
+    };
+
+    // Valid Argon2 S2K specifier (20 bytes): [4, salt(16), t=1, p=4, encoded_m=5].
+    let valid_argon2 = |t: u8, p: u8, m: u8| {
+        let mut s = vec![4u8];
+        s.extend_from_slice(&[0x11u8; 16]);
+        s.extend_from_slice(&[t, p, m]);
+        s
+    };
+
+    // 1. Valid boundary cases for Argon2 with AEAD (usage 253).
+    assert!(inspect_v6_secret_protection(&make_aead_with_s2k(&valid_argon2(1, 1, 3))).is_ok());
+    assert!(inspect_v6_secret_protection(&make_aead_with_s2k(&valid_argon2(3, 4, 5))).is_ok());
+    assert!(inspect_v6_secret_protection(&make_aead_with_s2k(&valid_argon2(2, 4, 31))).is_ok());
+
+    // 2. Argon2 with non-AEAD usage 254 MUST be rejected (RFC 9580 §3.7.1.4).
+    let err_254 =
+        inspect_v6_secret_protection(&make_cfb_with_s2k(&valid_argon2(1, 4, 16))).unwrap_err();
+    assert!(
+        matches!(err_254, Error::InvalidPacket(ref msg) if msg.contains("Argon2") && msg.contains("254")),
+        "unexpected error for usage 254 + Argon2: {err_254}"
+    );
+
+    // 3. Truncated (19 B) or oversized (21 B) Argon2 specifier MUST be rejected.
+    let mut trunc_argon2 = valid_argon2(1, 4, 16);
+    trunc_argon2.pop();
+    assert!(inspect_v6_secret_protection(&make_aead_with_s2k(&trunc_argon2)).is_err());
+
+    let mut long_argon2 = valid_argon2(1, 4, 16);
+    long_argon2.push(0);
+    assert!(inspect_v6_secret_protection(&make_aead_with_s2k(&long_argon2)).is_err());
+
+    // 4. Invalid Argon2 parameters: t == 0, p == 0, encoded_m < 3 + ceil(log2(p)), encoded_m > 31.
+    for &(t, p, m) in &[
+        (0, 1, 16), // t == 0
+        (1, 0, 16), // p == 0
+        (1, 1, 2),  // p=1 requires m >= 3
+        (1, 2, 3),  // p=2 requires m >= 4
+        (1, 3, 4),  // p=3 requires m >= 5
+        (1, 4, 4),  // p=4 requires m >= 5
+        (1, 5, 5),  // p=5 requires m >= 6
+        (1, 4, 32), // m > 31
+        (1, 4, 255),
+    ] {
+        let err =
+            inspect_v6_secret_protection(&make_aead_with_s2k(&valid_argon2(t, p, m))).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidPacket(ref msg) if msg.contains("Argon2")),
+            "expected Argon2 error for (t={t}, p={p}, m={m}), got: {err}"
+        );
+    }
+
+    // 5. Wrong lengths for Simple (0 -> 2B), Salted (1 -> 10B), and Iterated+Salted (3 -> 11B).
+    assert!(inspect_v6_secret_protection(&make_aead_with_s2k(&[0])).is_err());
+    assert!(inspect_v6_secret_protection(&make_aead_with_s2k(&[0, 8, 0])).is_err());
+    assert!(inspect_v6_secret_protection(&make_aead_with_s2k(&[1, 8, 0, 0])).is_err());
+    assert!(inspect_v6_secret_protection(&make_aead_with_s2k(&[3, 8, 0, 0, 0])).is_err());
+}
+
+#[test]
+fn validate_symmetric_cipher_block_lengths_and_aead_16b_requirement() {
+    // Valid Iterated+Salted S2K (11 bytes): [3, SHA256(8), salt(8), count(0x60)].
+    let mut s2k3 = vec![3u8, 8];
+    s2k3.extend_from_slice(&[0x11u8; 8]);
+    s2k3.push(0x60);
+
+    // 1. CFB (usage 254) with 8-byte block ciphers (IDEA=1, 3DES=2, CAST5=3, Blowfish=4):
+    //    8-byte IV MUST succeed; 16-byte IV MUST fail.
+    for cipher in [1u8, 2, 3, 4] {
+        let mut ok_8b = vec![254, (2 + s2k3.len() + 8) as u8, cipher, s2k3.len() as u8];
+        ok_8b.extend_from_slice(&s2k3);
+        ok_8b.extend_from_slice(&[0x22u8; 8]); // 8-byte IV
+        ok_8b.extend_from_slice(&[0xAAu8; 32 + 20]); // ciphertext + SHA-1
+        assert!(
+            inspect_v6_secret_protection(&ok_8b).is_ok(),
+            "CFB with 8-byte cipher {cipher} and 8B IV should succeed"
+        );
+
+        let mut bad_16b = vec![254, (2 + s2k3.len() + 16) as u8, cipher, s2k3.len() as u8];
+        bad_16b.extend_from_slice(&s2k3);
+        bad_16b.extend_from_slice(&[0x22u8; 16]); // wrong 16-byte IV for 8-byte cipher!
+        bad_16b.extend_from_slice(&[0xAAu8; 32 + 20]);
+        assert!(
+            inspect_v6_secret_protection(&bad_16b).is_err(),
+            "CFB with 8-byte cipher {cipher} and 16B IV must fail"
+        );
+    }
+
+    // 2. AEAD (usage 253) with EAX(1)/OCB(2)/GCM(3) MUST reject 8-byte ciphers (1..=4),
+    //    Plaintext (0), and reserved IDs (5, 6).
+    for (aead_alg, nonce_len) in [(1u8, 16usize), (2, 15), (3, 12)] {
+        for bad_cipher in [0u8, 1, 2, 3, 4, 5, 6] {
+            let mut pkt = vec![
+                253,
+                (3 + s2k3.len() + nonce_len) as u8,
+                bad_cipher,
+                aead_alg,
+                s2k3.len() as u8,
+            ];
+            pkt.extend_from_slice(&s2k3);
+            pkt.extend_from_slice(&vec![0x22u8; nonce_len]);
+            pkt.extend_from_slice(&[0xAAu8; 32 + 16]);
+            assert!(
+                inspect_v6_secret_protection(&pkt).is_err(),
+                "AEAD alg {aead_alg} with cipher {bad_cipher} must fail"
+            );
+        }
+    }
+
+    // 3. CFB (usage 254) MUST reject Plaintext (0) and reserved IDs (5, 6).
+    for bad_cipher in [0u8, 5, 6] {
+        let mut pkt = vec![
+            254,
+            (2 + s2k3.len() + 16) as u8,
+            bad_cipher,
+            s2k3.len() as u8,
+        ];
+        pkt.extend_from_slice(&s2k3);
+        pkt.extend_from_slice(&[0x22u8; 16]);
+        pkt.extend_from_slice(&[0xAAu8; 32 + 20]);
+        assert!(inspect_v6_secret_protection(&pkt).is_err());
+    }
+}
+
+#[test]
+fn certificate_packet_criticality_marker_trust_and_non_critical_tags() {
+    let (valid_tsk, valid_tpk) = make_synthetic_keypair();
+
+    // 1. Marker (10, even before primary key!), Trust (12), Padding (21), and unknown non-critical
+    //    packets (40, 63) MUST be accepted on extract & restore, and stripped from restored output.
+    let mut decorated_tsk = Vec::new();
+    encode_new_format_packet(10, b"PGP", &mut decorated_tsk).unwrap(); // leading Marker
+    decorated_tsk.extend_from_slice(&valid_tsk);
+    encode_new_format_packet(12, &[0x01, 0x02], &mut decorated_tsk).unwrap(); // Trust
+    encode_new_format_packet(21, &[0x00; 8], &mut decorated_tsk).unwrap(); // Padding
+    encode_new_format_packet(40, b"non-critical-40", &mut decorated_tsk).unwrap();
+    encode_new_format_packet(63, b"non-critical-63", &mut decorated_tsk).unwrap();
+
+    let (backup, _) = extract_from_tsk(&decorated_tsk, &ExtractOptions::default()).unwrap();
+
+    let mut decorated_tpk = Vec::new();
+    encode_new_format_packet(10, b"PGP", &mut decorated_tpk).unwrap();
+    decorated_tpk.extend_from_slice(&valid_tpk);
+    encode_new_format_packet(12, &[0x01, 0x02], &mut decorated_tpk).unwrap();
+    encode_new_format_packet(21, &[0x00; 8], &mut decorated_tpk).unwrap();
+    encode_new_format_packet(40, b"non-critical-40", &mut decorated_tpk).unwrap();
+    encode_new_format_packet(63, b"non-critical-63", &mut decorated_tpk).unwrap();
+
+    let (restored, _) = restore_to_tsk(&decorated_tpk, &backup).unwrap();
+    // Marker, Trust, Padding, and unknown non-critical tags must NOT leak into restored output.
+    assert_eq!(restored.as_slice(), valid_tsk.as_slice());
+
+    // 2. Unknown critical packet tags (e.g. 22, 39) MUST be rejected on extract & restore.
+    for unknown_critical in [22u8, 39] {
+        let mut bad_tsk = valid_tsk.clone();
+        encode_new_format_packet(unknown_critical, b"critical", &mut bad_tsk).unwrap();
+        assert!(matches!(
+            extract_from_tsk(&bad_tsk, &ExtractOptions::default()),
+            Err(Error::InvalidPacket(_))
+        ));
+
+        let mut bad_tpk = valid_tpk.clone();
+        encode_new_format_packet(unknown_critical, b"critical", &mut bad_tpk).unwrap();
+        assert!(matches!(
+            restore_to_tsk(&bad_tpk, &backup),
+            Err(Error::InvalidPacket(_))
+        ));
+    }
+
+    // 3. Malformed Marker packet (tag 10 body != "PGP") MUST be rejected on extract & restore.
+    for bad_marker in [&b""[..], &b"BAD"[..], &b"PGP!"[..]] {
+        let mut bad_tsk = Vec::new();
+        encode_new_format_packet(10, bad_marker, &mut bad_tsk).unwrap();
+        bad_tsk.extend_from_slice(&valid_tsk);
+        assert!(matches!(
+            extract_from_tsk(&bad_tsk, &ExtractOptions::default()),
+            Err(Error::InvalidPacket(ref msg)) if msg.contains("Marker")
+        ));
+
+        let mut bad_tpk = valid_tpk.clone();
+        encode_new_format_packet(10, bad_marker, &mut bad_tpk).unwrap();
+        assert!(matches!(
+            restore_to_tsk(&bad_tpk, &backup),
+            Err(Error::InvalidPacket(ref msg)) if msg.contains("Marker")
+        ));
+    }
+}
+
+#[test]
+fn enforce_certificate_packet_sequence_and_signature_types() {
+    let p_pub = make_v6_pub_body(35, &[0x11u8; 64]);
+    let s1_pub = make_v6_pub_body(36, &[0x22u8; 64]);
+    let s2_pub = make_v6_pub_body(36, &[0x33u8; 64]);
+    let p_sec = make_aead_secret_tail(0x41, 64);
+    let s1_sec = make_aead_secret_tail(0x42, 64);
+
+    let mut p_full = p_pub.clone();
+    p_full.extend_from_slice(&p_sec);
+    let mut s1_full = s1_pub.clone();
+    s1_full.extend_from_slice(&s1_sec);
+
+    let direct_sig = make_v6_sig_body(0x1F, 32);
+    let key_rev_sig = make_v6_sig_body(0x20, 32);
+    let uid_sig = make_v6_sig_body(0x13, 32);
+    let uid_rev_sig = make_v6_sig_body(0x30, 32);
+    let sub_bind_sig = make_v6_sig_body(0x18, 32);
+    let sub_rev_sig = make_v6_sig_body(0x28, 32);
+
+    // 1. Complete valid RFC 9580 sequence (direct-key, key rev, UID + cert + cert rev, subkey + binding + rev).
+    let mut valid_tsk = Vec::new();
+    encode_new_format_packet(TAG_SECRET_KEY, &p_full, &mut valid_tsk).unwrap();
+    encode_new_format_packet(2, &direct_sig, &mut valid_tsk).unwrap();
+    encode_new_format_packet(2, &key_rev_sig, &mut valid_tsk).unwrap();
+    encode_new_format_packet(13, b"Alice <a@example.org>", &mut valid_tsk).unwrap();
+    encode_new_format_packet(2, &uid_sig, &mut valid_tsk).unwrap();
+    encode_new_format_packet(2, &uid_rev_sig, &mut valid_tsk).unwrap();
+    encode_new_format_packet(TAG_SECRET_SUBKEY, &s1_full, &mut valid_tsk).unwrap();
+    encode_new_format_packet(2, &sub_bind_sig, &mut valid_tsk).unwrap();
+    encode_new_format_packet(2, &sub_rev_sig, &mut valid_tsk).unwrap();
+
+    let (backup, _) = extract_from_tsk(&valid_tsk, &ExtractOptions::default()).unwrap();
+
+    // 2. Subkey missing required binding signature (0x18) at EOF -> rejected on extract & restore.
+    let mut no_bind_tsk = Vec::new();
+    encode_new_format_packet(TAG_SECRET_KEY, &p_full, &mut no_bind_tsk).unwrap();
+    encode_new_format_packet(TAG_SECRET_SUBKEY, &s1_full, &mut no_bind_tsk).unwrap();
+    assert!(matches!(
+        extract_from_tsk(&no_bind_tsk, &ExtractOptions::default()),
+        Err(Error::InvalidPacket(ref msg)) if msg.contains("binding signature")
+    ));
+
+    let mut no_bind_tpk = Vec::new();
+    encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut no_bind_tpk).unwrap();
+    encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s1_pub, &mut no_bind_tpk).unwrap();
+    assert!(matches!(
+        restore_to_tsk(&no_bind_tpk, &backup),
+        Err(Error::InvalidPacket(ref msg)) if msg.contains("binding signature")
+    ));
+
+    // 3. Subkey followed only by subkey revocation (0x28) without 0x18 binding -> rejected.
+    let mut rev_only_tpk = no_bind_tpk.clone();
+    encode_new_format_packet(2, &sub_rev_sig, &mut rev_only_tpk).unwrap();
+    assert!(matches!(
+        restore_to_tsk(&rev_only_tpk, &backup),
+        Err(Error::InvalidPacket(ref msg)) if msg.contains("binding signature")
+    ));
+
+    // 4. First subkey missing binding sig before second subkey -> rejected.
+    let mut gap_tpk = no_bind_tpk.clone();
+    encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s2_pub, &mut gap_tpk).unwrap();
+    encode_new_format_packet(2, &sub_bind_sig, &mut gap_tpk).unwrap();
+    assert!(matches!(
+        restore_to_tsk(&gap_tpk, &backup),
+        Err(Error::InvalidPacket(ref msg)) if msg.contains("binding signature")
+    ));
+
+    // 5. User ID appearing AFTER a subkey -> rejected on both extract and restore.
+    let mut uid_after_sub_tpk = Vec::new();
+    encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut uid_after_sub_tpk).unwrap();
+    encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s1_pub, &mut uid_after_sub_tpk).unwrap();
+    encode_new_format_packet(2, &sub_bind_sig, &mut uid_after_sub_tpk).unwrap();
+    encode_new_format_packet(13, b"Late UID", &mut uid_after_sub_tpk).unwrap();
+    assert!(matches!(
+        restore_to_tsk(&uid_after_sub_tpk, &backup),
+        Err(Error::InvalidPacket(ref msg)) if msg.contains("cannot appear after a subkey")
+    ));
+
+    // 6. Wrong signature type for position (e.g. 0x18 after primary, 0x1F after UID, 0x13 after subkey).
+    let mut bad_pri_sig = Vec::new();
+    encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut bad_pri_sig).unwrap();
+    encode_new_format_packet(2, &sub_bind_sig, &mut bad_pri_sig).unwrap();
+    assert!(restore_to_tsk(&bad_pri_sig, &backup).is_err());
+
+    let mut bad_uid_sig = Vec::new();
+    encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut bad_uid_sig).unwrap();
+    encode_new_format_packet(13, b"Alice", &mut bad_uid_sig).unwrap();
+    encode_new_format_packet(2, &direct_sig, &mut bad_uid_sig).unwrap();
+    assert!(restore_to_tsk(&bad_uid_sig, &backup).is_err());
+
+    let mut bad_sub_sig = Vec::new();
+    encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut bad_sub_sig).unwrap();
+    encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s1_pub, &mut bad_sub_sig).unwrap();
+    encode_new_format_packet(2, &uid_sig, &mut bad_sub_sig).unwrap();
+    assert!(restore_to_tsk(&bad_sub_sig, &backup).is_err());
+}
+
+#[test]
 fn reject_v6_s2k_usage_255_on_extract_and_restore() {
     let p_pub = make_v6_pub_body(35, &[0x11u8; 64]);
     let s_pub = make_v6_pub_body(36, &[0x22u8; 64]);
@@ -335,10 +661,13 @@ fn reject_structural_certificate_anomalies() {
     let p_pub = make_v6_pub_body(35, &[0x11u8; 32]);
     let mut p_full = p_pub;
     p_full.extend_from_slice(&make_aead_secret_tail(0x11, 64));
+    let bind_sig = make_v6_sig_body(0x18, 32);
     let mut dup_tsk = Vec::new();
     encode_new_format_packet(TAG_SECRET_KEY, &p_full, &mut dup_tsk).unwrap();
     encode_new_format_packet(TAG_SECRET_SUBKEY, &sub_full, &mut dup_tsk).unwrap();
+    encode_new_format_packet(2, &bind_sig, &mut dup_tsk).unwrap();
     encode_new_format_packet(TAG_SECRET_SUBKEY, &sub_full, &mut dup_tsk).unwrap();
+    encode_new_format_packet(2, &bind_sig, &mut dup_tsk).unwrap();
     assert!(matches!(
         extract_from_tsk(&dup_tsk, &ExtractOptions::default()),
         Err(Error::DuplicateFingerprint(_))
@@ -395,10 +724,13 @@ fn gnu_dummy_stub_handling_on_primary_and_subkey() {
     s2_real.extend_from_slice(&make_aead_secret_tail(0x55, 64));
 
     // Primary dummy + subkey 1 dummy + subkey 2 real -> keeps primary_fpr, extracts only subkey 2.
+    let bind_sig = make_v6_sig_body(0x18, 32);
     let mut tsk = Vec::new();
     encode_new_format_packet(TAG_SECRET_KEY, &p_dummy, &mut tsk).unwrap();
     encode_new_format_packet(TAG_SECRET_SUBKEY, &s1_dummy, &mut tsk).unwrap();
+    encode_new_format_packet(2, &bind_sig, &mut tsk).unwrap();
     encode_new_format_packet(TAG_SECRET_SUBKEY, &s2_real, &mut tsk).unwrap();
+    encode_new_format_packet(2, &bind_sig, &mut tsk).unwrap();
 
     let (backup, report) = extract_from_tsk(&tsk, &ExtractOptions::default()).unwrap();
     assert!(backup.primary_secret.is_none());
@@ -409,6 +741,7 @@ fn gnu_dummy_stub_handling_on_primary_and_subkey() {
     let mut all_dummy = Vec::new();
     encode_new_format_packet(TAG_SECRET_KEY, &p_dummy, &mut all_dummy).unwrap();
     encode_new_format_packet(TAG_SECRET_SUBKEY, &s1_dummy, &mut all_dummy).unwrap();
+    encode_new_format_packet(2, &bind_sig, &mut all_dummy).unwrap();
     assert!(matches!(
         extract_from_tsk(&all_dummy, &ExtractOptions::default()),
         Err(Error::NoSecretKeys)

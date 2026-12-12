@@ -133,8 +133,10 @@ fingerprint = SHA-256( 0x9B || u32_be(len(public_body)) || public_body )
      - 校验 `body[0] == 6`，计算 `fpr`。
      - 若 `fpr` 命中 `subkey_fpr[i]`：输出新版 Tag `7`（`0xC7`）包，包体为 `body || subkey_sec[i]`。
      - 否则：原样输出该 Tag `14` 包。
-   - **其他所有包**（签名、User ID、User Attribute 等）：原样直通输出。
-4. 确认备份中的每一个 `subkey_fpr[i]` 都已成功匹配还原。
+   - **证书辅助包**（Tag `2` Signature、Tag `13` User ID、Tag `17` User Attribute）：原样直通输出。
+   - **应忽略的包**（Tag `10` Marker、Tag `12` 本地 Trust、Tag `21` Padding 及未知非关键包 `40..=63`）：忽略且不写入输出流。
+   - **未知关键包或非证书包**（其余 `0..=39`）：拒绝。
+4. 确认备份中的每一个 `subkey_fpr[i]` 都已成功匹配还原。因 PK6 恢复属于数据包级重组而不验证密码学签名，还原后应使用完整的 OpenPGP 实现（如 `sq`）进行校验。
 
 ### 极简恢复参考代码（Python 3 伪代码）
 

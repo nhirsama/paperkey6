@@ -33,7 +33,7 @@ enum Command {
         /// Input OpenPGP v6 secret key file (ASCII Armor or binary; defaults to stdin)
         input: Option<PathBuf>,
 
-        /// Write output to FILE instead of stdout (created with 0600 permissions on Unix)
+        /// Write output to FILE instead of stdout (refuses existing files; mode 0600 on Unix)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
 
@@ -64,7 +64,7 @@ enum Command {
         #[arg(short = 's', long = "secrets", value_name = "FILE")]
         secrets: Option<PathBuf>,
 
-        /// Write restored secret key to FILE instead of stdout (created with 0600 permissions on Unix)
+        /// Write restored secret key to FILE instead of stdout (refuses existing files; mode 0600 on Unix)
         #[arg(short = 'o', long = "output", value_name = "FILE")]
         output: Option<PathBuf>,
 
@@ -171,6 +171,11 @@ fn run(cli: Cli) -> Result<()> {
 
             let (restored_bin, report) = restore_to_tsk(&pub_bytes, &backup)?;
 
+            if report.has_unencrypted {
+                eprintln!(
+                    "warning: restored secret key contains UNENCRYPTED secret key material; protect it with a passphrase or store securely"
+                );
+            }
             for fpr in &report.unmatched_pubring_subkeys {
                 eprintln!(
                     "note: public subkey {} was not in backup and remains public-only",
@@ -262,7 +267,7 @@ fn write_secret_output(path: Option<&Path>, data: &[u8]) -> Result<()> {
     match path {
         Some(p) if p != Path::new("-") => {
             let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;

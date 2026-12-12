@@ -137,6 +137,14 @@ pub fn make_gnu_dummy_secret_tail() -> Vec<u8> {
     vec![254, 7, 9, 5, 101, b'G', b'N', b'U', 1]
 }
 
+/// Build a synthetic v6 Signature packet body with the requested RFC 9580 signature type.
+pub fn make_v6_sig_body(sig_type: u8, len: usize) -> Vec<u8> {
+    let mut sig = vec![0x5Au8; len.max(6)];
+    sig[0] = 6; // v6 signature
+    sig[1] = sig_type;
+    sig
+}
+
 /// Build a matching pair `(tsk_binary, tpk_binary)` with 1 primary key and 2 subkeys.
 pub fn make_synthetic_keypair() -> (Vec<u8>, Vec<u8>) {
     let p_pub = make_v6_pub_body(35, &[0x10u8; 64]);
@@ -149,33 +157,34 @@ pub fn make_synthetic_keypair() -> (Vec<u8>, Vec<u8>) {
     let s2_sec = make_aead_secret_tail(0x33, 96);
 
     let uid_body = b"Synthetic Test <test@example.org>";
-    let sig_body = [0x5Au8; 64];
+    let uid_sig = make_v6_sig_body(0x13, 64); // Positive certification
+    let subkey_sig = make_v6_sig_body(0x18, 64); // Subkey binding signature
 
     let mut tsk = Vec::new();
     let mut p_full = p_pub.clone();
     p_full.extend_from_slice(&p_sec);
     encode_new_format_packet(TAG_SECRET_KEY, &p_full, &mut tsk).unwrap();
     encode_new_format_packet(13, uid_body, &mut tsk).unwrap();
-    encode_new_format_packet(2, &sig_body, &mut tsk).unwrap();
+    encode_new_format_packet(2, &uid_sig, &mut tsk).unwrap();
 
     let mut s1_full = s1_pub.clone();
     s1_full.extend_from_slice(&s1_sec);
     encode_new_format_packet(TAG_SECRET_SUBKEY, &s1_full, &mut tsk).unwrap();
-    encode_new_format_packet(2, &sig_body, &mut tsk).unwrap();
+    encode_new_format_packet(2, &subkey_sig, &mut tsk).unwrap();
 
     let mut s2_full = s2_pub.clone();
     s2_full.extend_from_slice(&s2_sec);
     encode_new_format_packet(TAG_SECRET_SUBKEY, &s2_full, &mut tsk).unwrap();
-    encode_new_format_packet(2, &sig_body, &mut tsk).unwrap();
+    encode_new_format_packet(2, &subkey_sig, &mut tsk).unwrap();
 
     let mut tpk = Vec::new();
     encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut tpk).unwrap();
     encode_new_format_packet(13, uid_body, &mut tpk).unwrap();
-    encode_new_format_packet(2, &sig_body, &mut tpk).unwrap();
+    encode_new_format_packet(2, &uid_sig, &mut tpk).unwrap();
     encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s1_pub, &mut tpk).unwrap();
-    encode_new_format_packet(2, &sig_body, &mut tpk).unwrap();
+    encode_new_format_packet(2, &subkey_sig, &mut tpk).unwrap();
     encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s2_pub, &mut tpk).unwrap();
-    encode_new_format_packet(2, &sig_body, &mut tpk).unwrap();
+    encode_new_format_packet(2, &subkey_sig, &mut tpk).unwrap();
 
     (tsk, tpk)
 }

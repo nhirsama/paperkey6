@@ -162,13 +162,20 @@ fn random_v6_keypair(rng: &mut Rng) -> (Vec<u8>, Vec<u8>, bool) {
     }
     encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut tpk).unwrap();
 
-    // Random User ID + self-signature packets.
-    let mut sig = vec![0u8; 64 + rng.gen_range(256)];
-    rng.fill_bytes(&mut sig);
+    // Random User ID + v6 certification & subkey binding signature packets.
+    let mut uid_sig = vec![0u8; 64 + rng.gen_range(256)];
+    rng.fill_bytes(&mut uid_sig);
+    uid_sig[0] = 6;
+    uid_sig[1] = 0x13;
+    let mut sub_sig = vec![0u8; 64 + rng.gen_range(256)];
+    rng.fill_bytes(&mut sub_sig);
+    sub_sig[0] = 6;
+    sub_sig[1] = 0x18;
+
     encode_new_format_packet(13, b"Random User <rand@example.org>", &mut tsk).unwrap();
-    encode_new_format_packet(2, &sig, &mut tsk).unwrap();
+    encode_new_format_packet(2, &uid_sig, &mut tsk).unwrap();
     encode_new_format_packet(13, b"Random User <rand@example.org>", &mut tpk).unwrap();
-    encode_new_format_packet(2, &sig, &mut tpk).unwrap();
+    encode_new_format_packet(2, &uid_sig, &mut tpk).unwrap();
 
     for _ in 0..subkey_count {
         let mut s_pub_mat = vec![0u8; 32 + rng.gen_range(256)];
@@ -179,10 +186,10 @@ fn random_v6_keypair(rng: &mut Rng) -> (Vec<u8>, Vec<u8>, bool) {
         let mut s_full = s_pub.clone();
         s_full.extend_from_slice(&s_sec);
         encode_new_format_packet(TAG_SECRET_SUBKEY, &s_full, &mut tsk).unwrap();
-        encode_new_format_packet(2, &sig, &mut tsk).unwrap();
+        encode_new_format_packet(2, &sub_sig, &mut tsk).unwrap();
 
         encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s_pub, &mut tpk).unwrap();
-        encode_new_format_packet(2, &sig, &mut tpk).unwrap();
+        encode_new_format_packet(2, &sub_sig, &mut tpk).unwrap();
     }
 
     (tsk, tpk, use_unencrypted)

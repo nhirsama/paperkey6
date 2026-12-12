@@ -41,7 +41,9 @@ sq key export --cert <FPR> | paperkey6 extract --key <FPR1> --key <FPR2> -o subs
 
 ### 还原（`restore`）
 
-结合公钥证书（Armor / 二进制）与 PK6 备份（自动识别 `base16` / `raw`）还原私钥。默认输出 RFC 9580 ASCII Armor（`--binary` 输出二进制）；Unix 下 `-o` 自动以 `0600` 权限创建文件。
+结合公钥证书（Armor / 二进制）与 PK6 备份（自动识别 `base16` / `raw`）还原私钥。默认输出 RFC 9580 ASCII Armor（`--binary` 输出二进制）；`-o` 拒绝覆盖已有文件，Unix 下新建文件权限自动设为 `0600`。
+
+`paperkey6` 仅作数据包级提取与还原，不验证密码学签名；还原后请使用完整的 OpenPGP 实现（如 `sq key import`）进行校验。
 
 ```sh
 paperkey6 restore --pubring pub.asc --secrets backup.txt -o secret.asc

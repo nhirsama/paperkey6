@@ -41,7 +41,9 @@ sq key export --cert <FPR> | paperkey6 extract --key <FPR1> --key <FPR2> -o subs
 
 ### Restore
 
-Combines a public key certificate (Armor or binary) with a PK6 backup (`base16` or `raw`, auto-detected). Outputs RFC 9580 ASCII Armor by default (`--binary` for raw packets); `-o` creates files with mode `0600` on Unix.
+Combines a public key certificate (Armor or binary) with a PK6 backup (`base16` or `raw`, auto-detected). Outputs RFC 9580 ASCII Armor by default (`--binary` for raw packets); `-o` refuses existing files and creates new files with mode `0600` on Unix.
+
+`paperkey6` operates at the packet level without verifying cryptographic signatures; always validate the restored key with a full OpenPGP implementation (e.g., `sq key import`).
 
 ```sh
 paperkey6 restore --pubring pub.asc --secrets backup.txt -o secret.asc

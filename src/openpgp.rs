@@ -74,6 +74,11 @@ impl fmt::Display for SecretProtection {
 
 fn sym_alg_name(id: u8) -> String {
     match id {
+        0 => "Plaintext".into(),
+        1 => "IDEA".into(),
+        2 => "3DES".into(),
+        3 => "CAST5".into(),
+        4 => "Blowfish".into(),
         7 => "AES-128".into(),
         8 => "AES-192".into(),
         9 => "AES-256".into(),
@@ -154,8 +159,30 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             if is_gnu_dummy_s2k(s2k_spec) {
                 return Ok(SecretProtection::GnuDummy);
             }
+            if sym_alg == 0 {
+                return Err(Error::InvalidPacket(
+                    "symmetric algorithm 0 (Plaintext) is forbidden for encrypted AEAD secret key"
+                        .into(),
+                ));
+            }
+            let s2k_type = validate_s2k_specifier(s2k_spec, true)?;
             let nonce_len = params_len - (3 + s2k_len);
             if let Some(expected_nonce) = known_aead_nonce_len(aead_alg) {
+                // RFC 9580 §9.6 / §5.5.3: EAX (1), OCB (2), and GCM (3) require a 16-octet block cipher.
+                if let Some(block_len) = known_cipher_block_len(sym_alg) {
+                    if block_len != 16 {
+                        return Err(Error::InvalidPacket(format!(
+                            "AEAD mode {} requires a 16-byte block cipher, got {} ({block_len}-byte block) per RFC 9580",
+                            aead_alg_name(aead_alg),
+                            sym_alg_name(sym_alg)
+                        )));
+                    }
+                } else if matches!(sym_alg, 5 | 6) {
+                    return Err(Error::InvalidPacket(format!(
+                        "reserved symmetric algorithm ID {sym_alg} cannot be used with AEAD mode {}",
+                        aead_alg_name(aead_alg)
+                    )));
+                }
                 if nonce_len != expected_nonce {
                     return Err(Error::InvalidPacket(format!(
                         "invalid v6 AEAD nonce length for {}: expected {expected_nonce} bytes, got {nonce_len}",
@@ -176,7 +203,7 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             Ok(SecretProtection::Aead {
                 sym_alg,
                 aead_alg,
-                s2k_type: s2k_spec.first().copied(),
+                s2k_type: Some(s2k_type),
             })
         }
         254 => {
@@ -210,6 +237,18 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             if is_gnu_dummy_s2k(s2k_spec) {
                 return Ok(SecretProtection::GnuDummy);
             }
+            if sym_alg == 0 {
+                return Err(Error::InvalidPacket(
+                    "symmetric algorithm 0 (Plaintext) is forbidden for encrypted CFB secret key"
+                        .into(),
+                ));
+            }
+            if matches!(sym_alg, 5 | 6) {
+                return Err(Error::InvalidPacket(format!(
+                    "reserved symmetric algorithm ID {sym_alg} is invalid for CFB secret key"
+                )));
+            }
+            let s2k_type = validate_s2k_specifier(s2k_spec, false)?;
             let iv_len = params_len - (2 + s2k_len);
             if let Some(expected_iv) = known_cipher_block_len(sym_alg) {
                 if iv_len != expected_iv {
@@ -231,7 +270,7 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             }
             Ok(SecretProtection::CfbSha1 {
                 sym_alg,
-                s2k_type: s2k_spec.first().copied(),
+                s2k_type: Some(s2k_type),
             })
         }
         255 => Err(Error::InvalidPacket(
@@ -242,6 +281,80 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             "legacy S2K usage {other} is forbidden for OpenPGP v6 secret key packets per RFC 9580 Section 5.5.3; expected 0, 253, or 254"
         ))),
     }
+}
+
+/// Validate known RFC 9580 Section 3.7.1 S2K specifier lengths and parameter constraints.
+fn validate_s2k_specifier(s2k_spec: &[u8], is_aead: bool) -> Result<u8> {
+    let s2k_type = s2k_spec[0];
+    match s2k_type {
+        0 => {
+            // Simple S2K (RFC 9580 §3.7.1.1): [0, hash_alg]
+            if s2k_spec.len() != 2 {
+                return Err(Error::InvalidPacket(format!(
+                    "invalid Simple S2K length: expected 2 bytes, got {}",
+                    s2k_spec.len()
+                )));
+            }
+        }
+        1 => {
+            // Salted S2K (RFC 9580 §3.7.1.2): [1, hash_alg, salt(8)]
+            if s2k_spec.len() != 10 {
+                return Err(Error::InvalidPacket(format!(
+                    "invalid Salted S2K length: expected 10 bytes, got {}",
+                    s2k_spec.len()
+                )));
+            }
+        }
+        3 => {
+            // Iterated and Salted S2K (RFC 9580 §3.7.1.3): [3, hash_alg, salt(8), count(1)]
+            if s2k_spec.len() != 11 {
+                return Err(Error::InvalidPacket(format!(
+                    "invalid Iterated+Salted S2K length: expected 11 bytes, got {}",
+                    s2k_spec.len()
+                )));
+            }
+        }
+        4 => {
+            // Argon2 S2K (RFC 9580 §3.7.1.4 & §5.5.3):
+            // MUST NOT be used with non-AEAD usage (e.g. usage 254 CFB).
+            if !is_aead {
+                return Err(Error::InvalidPacket(
+                    "Argon2 S2K (type 4) is forbidden with non-AEAD S2K usage 254 per RFC 9580 Section 3.7.1.4"
+                        .into(),
+                ));
+            }
+            // Exact layout: [4, salt(16), t(1), p(1), encoded_m(1)] = 20 octets.
+            if s2k_spec.len() != 20 {
+                return Err(Error::InvalidPacket(format!(
+                    "invalid Argon2 S2K length: expected 20 bytes, got {}",
+                    s2k_spec.len()
+                )));
+            }
+            let t = s2k_spec[17];
+            let p = s2k_spec[18];
+            let encoded_m = s2k_spec[19];
+            if t == 0 {
+                return Err(Error::InvalidPacket(
+                    "invalid Argon2 S2K parameter: passes t must be >= 1".into(),
+                ));
+            }
+            if p == 0 {
+                return Err(Error::InvalidPacket(
+                    "invalid Argon2 S2K parameter: parallelism p must be >= 1".into(),
+                ));
+            }
+            let min_m = 3u8 + (8u8 - (p - 1).leading_zeros() as u8);
+            if encoded_m < min_m || encoded_m > 31 {
+                return Err(Error::InvalidPacket(format!(
+                    "invalid Argon2 S2K parameter: encoded_m ({encoded_m}) must be in {min_m}..=31 for p={p} per RFC 9580 Section 3.7.1.4"
+                )));
+            }
+        }
+        _ => {
+            // Unknown or private S2K specifier: length is bounded by v6 s2k_len.
+        }
+    }
+    Ok(s2k_type)
 }
 
 fn known_aead_nonce_len(aead_alg: u8) -> Option<usize> {
@@ -255,14 +368,179 @@ fn known_aead_nonce_len(aead_alg: u8) -> Option<usize> {
 
 fn known_cipher_block_len(sym_alg: u8) -> Option<usize> {
     match sym_alg {
+        1..=4 => Some(8),   // IDEA, 3DES, CAST5, Blowfish
         7..=13 => Some(16), // AES-128/192/256, Twofish, Camellia-128/192/256
         _ => None,
     }
 }
 
-/// Allowed non-key packet tags inside an OpenPGP Transferable Public/Secret Key (RFC 9580 §10.1–10.2).
-fn is_valid_cert_aux_tag(tag: u8) -> bool {
-    matches!(tag, 2 | 12 | 13 | 17 | 21)
+/// Classification of non-key packet tags in a certificate stream per RFC 9580 §4.3, §5.8, §5.10, §5.14.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuxPacketAction {
+    /// Known certificate auxiliary packet preserved verbatim on restore (Signature, User ID, User Attribute).
+    Preserve,
+    /// Packet that RFC 9580 requires ignoring and omitting from transferable output:
+    /// Marker (10, validated separately), local Trust (12), Padding (21), and unknown non-critical tags (40..=63).
+    Ignore,
+    /// Known non-certificate or unknown critical packet tag (0..=39): MUST reject.
+    Reject,
+}
+
+fn classify_aux_tag(tag: u8) -> AuxPacketAction {
+    match tag {
+        2 | 13 | 17 => AuxPacketAction::Preserve,
+        10 | 12 | 21 | 40..=63 => AuxPacketAction::Ignore,
+        _ => AuxPacketAction::Reject,
+    }
+}
+
+/// Validate a Marker packet body (RFC 9580 Section 5.8: must be the 3 octets "PGP").
+fn validate_marker_packet(body: &[u8]) -> Result<()> {
+    if body != b"PGP" {
+        return Err(Error::InvalidPacket(format!(
+            "invalid Marker packet (tag 10): body must be exactly \"PGP\" (3 bytes), got {} bytes per RFC 9580 Section 5.8",
+            body.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Extract the signature type octet from a Signature packet body (RFC 9580 Section 5.2).
+fn parse_signature_type(body: &[u8]) -> Result<u8> {
+    if body.is_empty() {
+        return Err(Error::InvalidPacket("empty Signature packet body".into()));
+    }
+    match body[0] {
+        4 | 6 => {
+            if body.len() < 2 {
+                return Err(Error::InvalidPacket(
+                    "truncated v4/v6 Signature packet body".into(),
+                ));
+            }
+            Ok(body[1])
+        }
+        3 => {
+            if body.len() < 3 || body[1] != 5 {
+                return Err(Error::InvalidPacket(
+                    "malformed v3 Signature packet body".into(),
+                ));
+            }
+            Ok(body[2])
+        }
+        ver => Err(Error::InvalidPacket(format!(
+            "unsupported Signature packet version {ver}"
+        ))),
+    }
+}
+
+/// State machine enforcing the RFC 9580 §10.1–10.2 Transferable Key packet sequence grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CertGrammarState {
+    ExpectPrimary,
+    AfterPrimary,
+    AfterUser,
+    AfterSubkey { has_binding_sig: bool },
+}
+
+impl CertGrammarState {
+    fn on_primary(&mut self) -> Result<()> {
+        match *self {
+            CertGrammarState::ExpectPrimary => {
+                *self = CertGrammarState::AfterPrimary;
+                Ok(())
+            }
+            _ => Err(Error::MultipleCertificates),
+        }
+    }
+
+    fn on_user(&mut self, tag: u8) -> Result<()> {
+        match *self {
+            CertGrammarState::ExpectPrimary => Err(Error::InvalidPacket(format!(
+                "certificate must begin with a primary key packet, found tag {tag}"
+            ))),
+            CertGrammarState::AfterPrimary | CertGrammarState::AfterUser => {
+                *self = CertGrammarState::AfterUser;
+                Ok(())
+            }
+            CertGrammarState::AfterSubkey { .. } => Err(Error::InvalidPacket(format!(
+                "User ID / User Attribute packet (tag {tag}) cannot appear after a subkey packet per RFC 9580 Section 10.1"
+            ))),
+        }
+    }
+
+    fn on_subkey(&mut self) -> Result<()> {
+        match *self {
+            CertGrammarState::ExpectPrimary => Err(Error::InvalidPacket(
+                "encountered subkey packet before primary key packet".into(),
+            )),
+            CertGrammarState::AfterSubkey {
+                has_binding_sig: false,
+            } => Err(Error::InvalidPacket(
+                "subkey packet is missing a required subkey binding signature (0x18) per RFC 9580 Section 10.1"
+                    .into(),
+            )),
+            CertGrammarState::AfterPrimary
+            | CertGrammarState::AfterUser
+            | CertGrammarState::AfterSubkey {
+                has_binding_sig: true,
+            } => {
+                *self = CertGrammarState::AfterSubkey {
+                    has_binding_sig: false,
+                };
+                Ok(())
+            }
+        }
+    }
+
+    fn on_signature(&mut self, body: &[u8]) -> Result<()> {
+        let sig_type = parse_signature_type(body)?;
+        match self {
+            CertGrammarState::ExpectPrimary => Err(Error::InvalidPacket(
+                "certificate must begin with a primary key packet, found Signature (tag 2)".into(),
+            )),
+            CertGrammarState::AfterPrimary => match sig_type {
+                0x1F | 0x20 => Ok(()), // Direct-Key signature or Key Revocation signature
+                other => Err(Error::InvalidPacket(format!(
+                    "invalid signature type 0x{other:02X} directly following primary key (expected 0x1F or 0x20 per RFC 9580 Section 10.1)"
+                ))),
+            },
+            CertGrammarState::AfterUser => match sig_type {
+                0x10..=0x13 | 0x30 => Ok(()), // User certifications or Certification revocation
+                other => Err(Error::InvalidPacket(format!(
+                    "invalid signature type 0x{other:02X} following User ID/Attribute (expected 0x10..=0x13 or 0x30 per RFC 9580 Section 10.1)"
+                ))),
+            },
+            CertGrammarState::AfterSubkey { has_binding_sig } => match sig_type {
+                0x18 => {
+                    *has_binding_sig = true;
+                    Ok(())
+                }
+                0x28 => Ok(()), // Subkey revocation signature
+                other => Err(Error::InvalidPacket(format!(
+                    "invalid signature type 0x{other:02X} following subkey (expected 0x18 binding or 0x28 revocation per RFC 9580 Section 10.1)"
+                ))),
+            },
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            CertGrammarState::ExpectPrimary => Err(Error::InvalidPacket(
+                "no primary key packet found in certificate".into(),
+            )),
+            CertGrammarState::AfterSubkey {
+                has_binding_sig: false,
+            } => Err(Error::InvalidPacket(
+                "subkey packet is missing a required subkey binding signature (0x18) per RFC 9580 Section 10.1"
+                    .into(),
+            )),
+            CertGrammarState::AfterPrimary
+            | CertGrammarState::AfterUser
+            | CertGrammarState::AfterSubkey {
+                has_binding_sig: true,
+            } => Ok(()),
+        }
+    }
 }
 
 fn is_gnu_dummy_s2k(s2k_spec: &[u8]) -> bool {
@@ -520,14 +798,7 @@ pub fn extract_from_tsk(
 ) -> Result<(Backup, ExtractReport)> {
     let packets = parse_packets(tsk_bytes)?;
 
-    // RFC 9580 Section 10.2: a Transferable Secret Key MUST begin with a primary key packet.
-    if !matches!(packets[0].tag, TAG_SECRET_KEY | TAG_PUBLIC_KEY) {
-        return Err(Error::InvalidPacket(format!(
-            "transferable secret key must begin with a primary key packet (tag 5 or 6), found tag {}",
-            packets[0].tag
-        )));
-    }
-
+    let mut state = CertGrammarState::ExpectPrimary;
     let mut primary_fpr: Option<[u8; 32]> = None;
     let mut primary_secret: Option<Zeroizing<Vec<u8>>> = None;
     let mut subkeys: Vec<SubkeyBackup> = Vec::new();
@@ -536,15 +807,11 @@ pub fn extract_from_tsk(
 
     for pkt in &packets {
         match pkt.tag {
+            10 => {
+                validate_marker_packet(pkt.body)?;
+            }
             TAG_SECRET_KEY | TAG_PUBLIC_KEY => {
-                if primary_fpr.is_some() {
-                    return Err(Error::MultipleCertificates);
-                }
-                if !pkt.is_new_format {
-                    return Err(Error::InvalidPacket(
-                        "v6 primary key packet must use OpenPGP (new) packet header format".into(),
-                    ));
-                }
+                state.on_primary()?;
                 let (pub_body, secret_tail) = split_v6_key_body(pkt.tag, pkt.body)?;
                 let fpr = v6_fingerprint(pub_body)?;
                 primary_fpr = Some(fpr);
@@ -586,21 +853,12 @@ pub fn extract_from_tsk(
                 }
             }
             TAG_SECRET_SUBKEY => {
-                if primary_fpr.is_none() {
-                    return Err(Error::InvalidPacket(
-                        "encountered Secret-Subkey before primary key packet".into(),
-                    ));
-                }
+                state.on_subkey()?;
+                let (pub_body, secret_tail) = split_v6_key_body(pkt.tag, pkt.body)?;
+                let fpr = v6_fingerprint(pub_body)?;
                 if opts.primary_only {
                     continue;
                 }
-                if !pkt.is_new_format {
-                    return Err(Error::InvalidPacket(
-                        "v6 subkey packet must use OpenPGP (new) packet header format".into(),
-                    ));
-                }
-                let (pub_body, secret_tail) = split_v6_key_body(pkt.tag, pkt.body)?;
-                let fpr = v6_fingerprint(pub_body)?;
                 let prot = inspect_v6_secret_protection(secret_tail)?;
                 if prot.is_gnu_dummy() {
                     warnings.push(format!(
@@ -629,12 +887,7 @@ pub fn extract_from_tsk(
                 });
             }
             TAG_PUBLIC_SUBKEY => {
-                if !pkt.is_new_format {
-                    return Err(Error::InvalidPacket(
-                        "v6 Public-Subkey packet must use OpenPGP (new) packet header format"
-                            .into(),
-                    ));
-                }
+                state.on_subkey()?;
                 // Validate version even for public-only subkeys so mixed v4/v6 anomalies surface.
                 let (pub_body, tail) = split_v6_key_body(pkt.tag, pkt.body)?;
                 if !tail.is_empty() {
@@ -644,20 +897,26 @@ pub fn extract_from_tsk(
                 }
                 let _ = v6_fingerprint(pub_body)?;
             }
-            tag if is_valid_cert_aux_tag(tag) => {
-                // Signatures, User IDs, User Attributes, Trust, and Padding are ignored on extract.
+            2 => {
+                state.on_signature(pkt.body)?;
             }
-            other => {
-                return Err(Error::InvalidPacket(format!(
-                    "unexpected non-certificate packet tag {other} in transferable secret key (RFC 9580 Section 10.2)"
-                )));
+            13 | 17 => {
+                state.on_user(pkt.tag)?;
             }
+            tag => match classify_aux_tag(tag) {
+                AuxPacketAction::Ignore => {}
+                AuxPacketAction::Preserve => unreachable!(),
+                AuxPacketAction::Reject => {
+                    return Err(Error::InvalidPacket(format!(
+                        "unexpected critical or non-certificate packet tag {tag} in transferable secret key (RFC 9580 Sections 4.3, 10.2)"
+                    )));
+                }
+            },
         }
     }
 
-    let primary_fpr = primary_fpr.ok_or_else(|| {
-        Error::InvalidPacket("no primary key packet (tag 5 or 6) found in input".into())
-    })?;
+    state.finish()?;
+    let primary_fpr = primary_fpr.expect("validated by CertGrammarState::finish");
 
     // Apply --key <FPR> filter if specified.
     if !opts.key_filters.is_empty() {
@@ -767,6 +1026,7 @@ pub struct RestoreReport {
     pub primary_restored: bool,
     pub subkeys_restored: usize,
     pub unmatched_pubring_subkeys: Vec<[u8; 32]>,
+    pub has_unencrypted: bool,
 }
 
 /// Reconstruct an OpenPGP v6 Transferable Secret Key (binary packets) by combining a public key
@@ -776,7 +1036,8 @@ pub fn restore_to_tsk(
     backup: &Backup,
 ) -> Result<(Zeroizing<Vec<u8>>, RestoreReport)> {
     // Validate every backed-up v6 secret_tail before restoring (e.g., reject RFC 9580-forbidden
-    // S2K usage 255 or truncated/malformed S2K headers).
+    // S2K usage 255 / 1..=252, invalid Argon2/S2K parameters, or truncated/malformed S2K headers).
+    let mut has_unencrypted = false;
     if let Some(sec) = &backup.primary_secret {
         let prot = inspect_v6_secret_protection(sec)?;
         if prot.is_gnu_dummy() {
@@ -784,6 +1045,7 @@ pub fn restore_to_tsk(
                 "primary secret in backup is a GNU dummy stub, not real secret key material".into(),
             ));
         }
+        has_unencrypted |= prot.is_unencrypted();
     }
     for sk in &backup.subkeys {
         let prot = inspect_v6_secret_protection(&sk.secret)?;
@@ -792,26 +1054,13 @@ pub fn restore_to_tsk(
                 "subkey secret in backup is a GNU dummy stub, not real secret key material".into(),
             ));
         }
+        has_unencrypted |= prot.is_unencrypted();
     }
 
     let packets = parse_packets(pubring_bytes)?;
 
-    // RFC 9580 Section 10.1: a Transferable Public Key MUST begin with a Public-Key packet (tag 6).
-    if matches!(packets[0].tag, TAG_SECRET_KEY | TAG_SECRET_SUBKEY) {
-        return Err(Error::InvalidPacket(
-            "pubring input contains a secret key packet; pass the public certificate to --pubring"
-                .into(),
-        ));
-    }
-    if packets[0].tag != TAG_PUBLIC_KEY {
-        return Err(Error::InvalidPacket(format!(
-            "pubring must begin with a Public-Key packet (tag 6), found tag {}",
-            packets[0].tag
-        )));
-    }
-
     let mut out = Zeroizing::new(Vec::with_capacity(pubring_bytes.len() + 1024));
-    let mut seen_primary = false;
+    let mut state = CertGrammarState::ExpectPrimary;
     let mut primary_restored = false;
     let mut seen_pubring_keys: HashSet<[u8; 32]> = HashSet::new();
     let mut matched_subkeys: HashSet<[u8; 32]> = HashSet::new();
@@ -819,16 +1068,11 @@ pub fn restore_to_tsk(
 
     for pkt in &packets {
         match pkt.tag {
+            10 => {
+                validate_marker_packet(pkt.body)?;
+            }
             TAG_PUBLIC_KEY => {
-                if seen_primary {
-                    return Err(Error::MultipleCertificates);
-                }
-                seen_primary = true;
-                if !pkt.is_new_format {
-                    return Err(Error::InvalidPacket(
-                        "v6 Public-Key packet must use OpenPGP (new) packet header format".into(),
-                    ));
-                }
+                state.on_primary()?;
                 let (pub_body, tail) = split_v6_key_body(pkt.tag, pkt.body)?;
                 if !tail.is_empty() {
                     return Err(Error::InvalidPacket(
@@ -851,8 +1095,8 @@ pub fn restore_to_tsk(
                     encode_new_format_packet(TAG_SECRET_KEY, &body, &mut out)?;
                     primary_restored = true;
                 } else {
-                    // Offline primary key: preserve the Public-Key packet as-is.
-                    out.extend_from_slice(pkt.raw);
+                    // Offline primary key: emit in canonical OpenPGP (new) format.
+                    encode_new_format_packet(TAG_PUBLIC_KEY, pub_body, &mut out)?;
                 }
             }
             TAG_SECRET_KEY | TAG_SECRET_SUBKEY => {
@@ -862,17 +1106,7 @@ pub fn restore_to_tsk(
                 ));
             }
             TAG_PUBLIC_SUBKEY => {
-                if !seen_primary {
-                    return Err(Error::InvalidPacket(
-                        "encountered Public-Subkey before primary Public-Key packet".into(),
-                    ));
-                }
-                if !pkt.is_new_format {
-                    return Err(Error::InvalidPacket(
-                        "v6 Public-Subkey packet must use OpenPGP (new) packet header format"
-                            .into(),
-                    ));
-                }
+                state.on_subkey()?;
                 let (pub_body, tail) = split_v6_key_body(pkt.tag, pkt.body)?;
                 if !tail.is_empty() {
                     return Err(Error::InvalidPacket(
@@ -893,27 +1127,34 @@ pub fn restore_to_tsk(
                     matched_subkeys.insert(fpr);
                 } else {
                     // Subkey not present in backup (e.g., added later or excluded via --primary-only).
-                    out.extend_from_slice(pkt.raw);
+                    encode_new_format_packet(TAG_PUBLIC_SUBKEY, pub_body, &mut out)?;
                     unmatched_pubring_subkeys.push(fpr);
                 }
             }
-            tag if is_valid_cert_aux_tag(tag) => {
-                // Preserve User IDs, signatures, binding signatures, revocations, etc. verbatim.
+            2 => {
+                state.on_signature(pkt.body)?;
                 out.extend_from_slice(pkt.raw);
             }
-            other => {
-                return Err(Error::InvalidPacket(format!(
-                    "unexpected non-certificate packet tag {other} in public key certificate (RFC 9580 Section 10.1)"
-                )));
+            13 | 17 => {
+                state.on_user(pkt.tag)?;
+                out.extend_from_slice(pkt.raw);
             }
+            tag => match classify_aux_tag(tag) {
+                AuxPacketAction::Ignore => {
+                    // Ignore and strip local Trust (12), Padding (21), and unknown non-critical
+                    // packets (40..=63) from transferable output.
+                }
+                AuxPacketAction::Preserve => unreachable!(),
+                AuxPacketAction::Reject => {
+                    return Err(Error::InvalidPacket(format!(
+                        "unexpected critical or non-certificate packet tag {tag} in public key certificate (RFC 9580 Sections 4.3, 10.1)"
+                    )));
+                }
+            },
         }
     }
 
-    if !seen_primary {
-        return Err(Error::InvalidPacket(
-            "no primary Public-Key packet (tag 6) found in pubring".into(),
-        ));
-    }
+    state.finish()?;
 
     // Ensure every backed-up subkey was matched and restored.
     for sk in &backup.subkeys {
@@ -928,6 +1169,7 @@ pub fn restore_to_tsk(
         primary_restored,
         subkeys_restored: matched_subkeys.len(),
         unmatched_pubring_subkeys,
+        has_unencrypted,
     };
 
     Ok((out, report))
@@ -984,23 +1226,34 @@ mod tests {
         let primary_sec = make_fake_aead_secret_tail(64);
         let sub_pub = make_fake_v6_pub_body(36, &vec![0xBBu8; 1216]);
         let sub_sec = make_fake_aead_secret_tail(96);
-        let sig_body = vec![0x55u8; 3350];
+        let direct_sig = {
+            let mut s = vec![0x55u8; 3350];
+            s[0] = 6; // v6 signature
+            s[1] = 0x1F; // Direct-Key signature
+            s
+        };
+        let subkey_binding_sig = {
+            let mut s = vec![0x55u8; 3350];
+            s[0] = 6; // v6 signature
+            s[1] = 0x18; // Subkey Binding signature
+            s
+        };
 
         let mut tsk = Vec::new();
         let mut sec_primary_body = primary_pub.clone();
         sec_primary_body.extend_from_slice(&primary_sec);
         encode_new_format_packet(TAG_SECRET_KEY, &sec_primary_body, &mut tsk).unwrap();
-        encode_new_format_packet(2, &sig_body, &mut tsk).unwrap();
+        encode_new_format_packet(2, &direct_sig, &mut tsk).unwrap();
         let mut sec_sub_body = sub_pub.clone();
         sec_sub_body.extend_from_slice(&sub_sec);
         encode_new_format_packet(TAG_SECRET_SUBKEY, &sec_sub_body, &mut tsk).unwrap();
-        encode_new_format_packet(2, &sig_body, &mut tsk).unwrap();
+        encode_new_format_packet(2, &subkey_binding_sig, &mut tsk).unwrap();
 
         let mut tpk = Vec::new();
         encode_new_format_packet(TAG_PUBLIC_KEY, &primary_pub, &mut tpk).unwrap();
-        encode_new_format_packet(2, &sig_body, &mut tpk).unwrap();
+        encode_new_format_packet(2, &direct_sig, &mut tpk).unwrap();
         encode_new_format_packet(TAG_PUBLIC_SUBKEY, &sub_pub, &mut tpk).unwrap();
-        encode_new_format_packet(2, &sig_body, &mut tpk).unwrap();
+        encode_new_format_packet(2, &subkey_binding_sig, &mut tpk).unwrap();
 
         let (backup, report) = extract_from_tsk(&tsk, &ExtractOptions::default()).unwrap();
         assert!(!report.has_unencrypted);
