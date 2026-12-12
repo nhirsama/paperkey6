@@ -6,7 +6,7 @@ Extract and restore secret material from OpenPGP v6 (RFC 9580 / RFC 9980) keys f
 
 Public keys, user IDs, and signatures are stripped; only fingerprints and raw secret packets are kept. Works without decrypting the key.
 
-## Size (`sq 1.4.1`)
+## Size
 
 | Suite (v6) | Secret Key (Binary) | `paperkey6` (`raw`) | Ratio |
 |---|---:|---:|---:|
