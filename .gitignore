@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.pgp
+*.asc
+*.rev
+*.txt
+!tests/fixtures/**

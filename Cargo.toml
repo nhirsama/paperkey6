@@ -1,0 +1,19 @@
+[package]
+name = "paperkey6"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Extract and restore OpenPGP v6 (RFC 9580 / RFC 9980 PQC) secret keys for long-term paper backups"
+license = "MIT"
+keywords = ["openpgp", "pgp", "paperkey", "rfc9580", "pqc"]
+categories = ["command-line-utilities", "cryptography"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
