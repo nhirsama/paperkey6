@@ -33,12 +33,7 @@ pub enum SecretProtection {
         sym_alg: u8,
         s2k_type: Option<u8>,
     },
-    LegacyCfb {
-        sym_alg: u8,
-        s2k_type: Option<u8>,
-    },
     GnuDummy,
-    Other(u8),
 }
 
 impl SecretProtection {
@@ -72,14 +67,7 @@ impl fmt::Display for SecretProtection {
                 sym_alg_name(*sym_alg),
                 s2k_type_name(*s2k_type)
             ),
-            SecretProtection::LegacyCfb { sym_alg, s2k_type } => write!(
-                f,
-                "Legacy CFB (cipher {}, s2k {})",
-                sym_alg_name(*sym_alg),
-                s2k_type_name(*s2k_type)
-            ),
             SecretProtection::GnuDummy => write!(f, "GNU dummy stub (offline key)"),
-            SecretProtection::Other(u) => write!(f, "other (S2K usage {u})"),
         }
     }
 }
@@ -136,7 +124,8 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
         }
         253 => {
             // RFC 9580 Section 5.5.3 (v6 AEAD):
-            // [0]=253, [1]=params_len, [2]=sym_alg, [3]=aead_alg, [4]=s2k_len, [5..5+s2k_len]=s2k
+            // [0]=253, [1]=params_len, [2]=sym_alg, [3]=aead_alg, [4]=s2k_len, [5..5+s2k_len]=s2k,
+            // followed by nonce (params_len - 3 - s2k_len bytes), ciphertext, and 16-byte AEAD tag.
             if secret_tail.len() < 5 {
                 return Err(Error::InvalidPacket(
                     "truncated v6 AEAD secret key S2K parameters".into(),
@@ -151,6 +140,11 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             let sym_alg = secret_tail[2];
             let aead_alg = secret_tail[3];
             let s2k_len = secret_tail[4] as usize;
+            if s2k_len == 0 {
+                return Err(Error::InvalidPacket(
+                    "v6 AEAD secret key has zero-length S2K specifier".into(),
+                ));
+            }
             if 3 + s2k_len > params_len {
                 return Err(Error::InvalidPacket(
                     "v6 AEAD S2K length exceeds parameter block".into(),
@@ -160,10 +154,24 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             if is_gnu_dummy_s2k(s2k_spec) {
                 return Ok(SecretProtection::GnuDummy);
             }
-            if secret_tail.len() <= 2 + params_len {
+            let nonce_len = params_len - (3 + s2k_len);
+            if let Some(expected_nonce) = known_aead_nonce_len(aead_alg) {
+                if nonce_len != expected_nonce {
+                    return Err(Error::InvalidPacket(format!(
+                        "invalid v6 AEAD nonce length for {}: expected {expected_nonce} bytes, got {nonce_len}",
+                        aead_alg_name(aead_alg)
+                    )));
+                }
+            } else if nonce_len == 0 {
                 return Err(Error::InvalidPacket(
-                    "v6 AEAD secret key packet has no encrypted key material".into(),
+                    "v6 AEAD secret key parameter block is missing nonce".into(),
                 ));
+            }
+            let ct_and_tag_len = secret_tail.len() - (2 + params_len);
+            if ct_and_tag_len <= 16 {
+                return Err(Error::InvalidPacket(format!(
+                    "v6 AEAD secret key ciphertext+tag too short ({ct_and_tag_len} bytes; must exceed 16-byte tag)"
+                )));
             }
             Ok(SecretProtection::Aead {
                 sym_alg,
@@ -171,9 +179,10 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
                 s2k_type: s2k_spec.first().copied(),
             })
         }
-        254 | 255 => {
-            // RFC 9580 Section 5.5.3 (v6 CFB):
-            // [0]=254/255, [1]=params_len, [2]=sym_alg, [3]=s2k_len, [4..4+s2k_len]=s2k
+        254 => {
+            // RFC 9580 Section 5.5.3 (v6 CFB with SHA-1):
+            // [0]=254, [1]=params_len, [2]=sym_alg, [3]=s2k_len, [4..4+s2k_len]=s2k,
+            // followed by IV (params_len - 2 - s2k_len bytes), ciphertext, and 20-byte SHA-1 digest.
             if secret_tail.len() < 4 {
                 return Err(Error::InvalidPacket(
                     "truncated v6 CFB secret key S2K parameters".into(),
@@ -187,6 +196,11 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             }
             let sym_alg = secret_tail[2];
             let s2k_len = secret_tail[3] as usize;
+            if s2k_len == 0 {
+                return Err(Error::InvalidPacket(
+                    "v6 CFB secret key has zero-length S2K specifier".into(),
+                ));
+            }
             if 2 + s2k_len > params_len {
                 return Err(Error::InvalidPacket(
                     "v6 CFB S2K length exceeds parameter block".into(),
@@ -196,25 +210,59 @@ pub fn inspect_v6_secret_protection(secret_tail: &[u8]) -> Result<SecretProtecti
             if is_gnu_dummy_s2k(s2k_spec) {
                 return Ok(SecretProtection::GnuDummy);
             }
-            if secret_tail.len() <= 2 + params_len {
+            let iv_len = params_len - (2 + s2k_len);
+            if let Some(expected_iv) = known_cipher_block_len(sym_alg) {
+                if iv_len != expected_iv {
+                    return Err(Error::InvalidPacket(format!(
+                        "invalid v6 CFB IV length for {}: expected {expected_iv} bytes, got {iv_len}",
+                        sym_alg_name(sym_alg)
+                    )));
+                }
+            } else if iv_len == 0 {
                 return Err(Error::InvalidPacket(
-                    "v6 CFB secret key packet has no encrypted key material".into(),
+                    "v6 CFB secret key parameter block is missing IV".into(),
                 ));
             }
-            if secret_tail[0] == 254 {
-                Ok(SecretProtection::CfbSha1 {
-                    sym_alg,
-                    s2k_type: s2k_spec.first().copied(),
-                })
-            } else {
-                Ok(SecretProtection::LegacyCfb {
-                    sym_alg,
-                    s2k_type: s2k_spec.first().copied(),
-                })
+            let ct_and_hash_len = secret_tail.len() - (2 + params_len);
+            if ct_and_hash_len <= 20 {
+                return Err(Error::InvalidPacket(format!(
+                    "v6 CFB secret key ciphertext+SHA1 too short ({ct_and_hash_len} bytes; must exceed 20-byte digest)"
+                )));
             }
+            Ok(SecretProtection::CfbSha1 {
+                sym_alg,
+                s2k_type: s2k_spec.first().copied(),
+            })
         }
-        other => Ok(SecretProtection::Other(other)),
+        255 => Err(Error::InvalidPacket(
+            "S2K usage 255 (malleable CFB) is forbidden for OpenPGP v6 secret key packets per RFC 9580 Section 5.5.3"
+                .into(),
+        )),
+        other => Err(Error::InvalidPacket(format!(
+            "legacy S2K usage {other} is forbidden for OpenPGP v6 secret key packets per RFC 9580 Section 5.5.3; expected 0, 253, or 254"
+        ))),
     }
+}
+
+fn known_aead_nonce_len(aead_alg: u8) -> Option<usize> {
+    match aead_alg {
+        1 => Some(16), // EAX
+        2 => Some(15), // OCB
+        3 => Some(12), // GCM
+        _ => None,
+    }
+}
+
+fn known_cipher_block_len(sym_alg: u8) -> Option<usize> {
+    match sym_alg {
+        7..=13 => Some(16), // AES-128/192/256, Twofish, Camellia-128/192/256
+        _ => None,
+    }
+}
+
+/// Allowed non-key packet tags inside an OpenPGP Transferable Public/Secret Key (RFC 9580 §10.1–10.2).
+fn is_valid_cert_aux_tag(tag: u8) -> bool {
+    matches!(tag, 2 | 12 | 13 | 17 | 21)
 }
 
 fn is_gnu_dummy_s2k(s2k_spec: &[u8]) -> bool {
@@ -326,7 +374,11 @@ pub fn parse_packets(data: &[u8]) -> Result<Vec<Packet<'_>>> {
                     pos += 4;
                     l
                 }
-                3 => data.len() - pos,
+                3 => {
+                    return Err(Error::InvalidPacket(format!(
+                        "legacy indeterminate-length packet header (tag {tag}) is not allowed per RFC 9580 Section 4.2.2"
+                    )));
+                }
                 _ => unreachable!(),
             };
             (tag, false, len)
@@ -413,6 +465,11 @@ pub fn split_v6_key_body(tag: u8, body: &[u8]) -> Result<(&[u8], &[u8])> {
         )));
     }
     let pub_len = u32::from_be_bytes([body[6], body[7], body[8], body[9]]) as usize;
+    if pub_len == 0 {
+        return Err(Error::InvalidPacket(format!(
+            "v6 key packet (tag {tag}) has zero-length public key material"
+        )));
+    }
     let prefix_len = 10usize
         .checked_add(pub_len)
         .ok_or_else(|| Error::InvalidPacket("v6 public key length overflow".into()))?;
@@ -462,6 +519,14 @@ pub fn extract_from_tsk(
     opts: &ExtractOptions,
 ) -> Result<(Backup, ExtractReport)> {
     let packets = parse_packets(tsk_bytes)?;
+
+    // RFC 9580 Section 10.2: a Transferable Secret Key MUST begin with a primary key packet.
+    if !matches!(packets[0].tag, TAG_SECRET_KEY | TAG_PUBLIC_KEY) {
+        return Err(Error::InvalidPacket(format!(
+            "transferable secret key must begin with a primary key packet (tag 5 or 6), found tag {}",
+            packets[0].tag
+        )));
+    }
 
     let mut primary_fpr: Option<[u8; 32]> = None;
     let mut primary_secret: Option<Zeroizing<Vec<u8>>> = None;
@@ -579,8 +644,13 @@ pub fn extract_from_tsk(
                 }
                 let _ = v6_fingerprint(pub_body)?;
             }
-            _ => {
-                // Signatures, User IDs, User Attributes, Padding, etc. are ignored on extract.
+            tag if is_valid_cert_aux_tag(tag) => {
+                // Signatures, User IDs, User Attributes, Trust, and Padding are ignored on extract.
+            }
+            other => {
+                return Err(Error::InvalidPacket(format!(
+                    "unexpected non-certificate packet tag {other} in transferable secret key (RFC 9580 Section 10.2)"
+                )));
             }
         }
     }
@@ -705,7 +775,40 @@ pub fn restore_to_tsk(
     pubring_bytes: &[u8],
     backup: &Backup,
 ) -> Result<(Zeroizing<Vec<u8>>, RestoreReport)> {
+    // Validate every backed-up v6 secret_tail before restoring (e.g., reject RFC 9580-forbidden
+    // S2K usage 255 or truncated/malformed S2K headers).
+    if let Some(sec) = &backup.primary_secret {
+        let prot = inspect_v6_secret_protection(sec)?;
+        if prot.is_gnu_dummy() {
+            return Err(Error::InvalidPacket(
+                "primary secret in backup is a GNU dummy stub, not real secret key material".into(),
+            ));
+        }
+    }
+    for sk in &backup.subkeys {
+        let prot = inspect_v6_secret_protection(&sk.secret)?;
+        if prot.is_gnu_dummy() {
+            return Err(Error::InvalidPacket(
+                "subkey secret in backup is a GNU dummy stub, not real secret key material".into(),
+            ));
+        }
+    }
+
     let packets = parse_packets(pubring_bytes)?;
+
+    // RFC 9580 Section 10.1: a Transferable Public Key MUST begin with a Public-Key packet (tag 6).
+    if matches!(packets[0].tag, TAG_SECRET_KEY | TAG_SECRET_SUBKEY) {
+        return Err(Error::InvalidPacket(
+            "pubring input contains a secret key packet; pass the public certificate to --pubring"
+                .into(),
+        ));
+    }
+    if packets[0].tag != TAG_PUBLIC_KEY {
+        return Err(Error::InvalidPacket(format!(
+            "pubring must begin with a Public-Key packet (tag 6), found tag {}",
+            packets[0].tag
+        )));
+    }
 
     let mut out = Zeroizing::new(Vec::with_capacity(pubring_bytes.len() + 1024));
     let mut seen_primary = false;
@@ -794,9 +897,14 @@ pub fn restore_to_tsk(
                     unmatched_pubring_subkeys.push(fpr);
                 }
             }
-            _ => {
+            tag if is_valid_cert_aux_tag(tag) => {
                 // Preserve User IDs, signatures, binding signatures, revocations, etc. verbatim.
                 out.extend_from_slice(pkt.raw);
+            }
+            other => {
+                return Err(Error::InvalidPacket(format!(
+                    "unexpected non-certificate packet tag {other} in public key certificate (RFC 9580 Section 10.1)"
+                )));
             }
         }
     }

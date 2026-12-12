@@ -3,13 +3,16 @@ mod common;
 use std::fs;
 
 use common::{
-    TempDir, make_aead_secret_tail, make_synthetic_keypair, make_v6_pub_body, run_paperkey6,
+    TempDir, make_aead_secret_tail, make_cfb_secret_tail, make_synthetic_keypair, make_v6_pub_body,
+    run_paperkey6,
 };
 use paperkey6::armor::{ARMOR_PRIVATE_KEY, ARMOR_PUBLIC_KEY, decode_maybe_armored, encode_armor};
-use paperkey6::format::{decode_auto, format_fpr_compact};
+use paperkey6::format::{Backup, SubkeyBackup, decode_auto, format_fpr_compact};
 use paperkey6::openpgp::{
-    TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, encode_new_format_packet,
+    TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY, encode_new_format_packet,
+    v6_fingerprint,
 };
+use zeroize::Zeroizing;
 
 #[test]
 fn cli_dash_stdin_stdout_and_file_permissions() {
@@ -311,4 +314,92 @@ fn cli_unencrypted_warning_banner_in_base16() {
     let enc_out = run_paperkey6(&["extract"], Some(&enc_tsk));
     assert!(enc_out.status.success());
     assert!(!String::from_utf8_lossy(&enc_out.stdout).contains("UNENCRYPTED"));
+}
+
+#[test]
+fn cli_rejects_forbidden_v6_s2k_usage_255_across_extract_inspect_restore() {
+    let tmp = TempDir::new("cli-s2k-255");
+    let p_pub = make_v6_pub_body(35, &[0x41u8; 64]);
+    let s_pub = make_v6_pub_body(36, &[0x42u8; 64]);
+    let p_fpr = v6_fingerprint(&p_pub).unwrap();
+    let s_fpr = v6_fingerprint(&s_pub).unwrap();
+
+    let good_sec = make_aead_secret_tail(0x51, 64);
+    let mut bad_sec_255 = make_cfb_secret_tail(0x52, 64);
+    bad_sec_255[0] = 255;
+
+    let mut tpk = Vec::new();
+    encode_new_format_packet(TAG_PUBLIC_KEY, &p_pub, &mut tpk).unwrap();
+    encode_new_format_packet(TAG_PUBLIC_SUBKEY, &s_pub, &mut tpk).unwrap();
+    let pub_file = tmp.path().join("pub.pgp");
+    fs::write(&pub_file, &tpk).unwrap();
+
+    // 1. CLI extract rejects primary key with S2K usage 255.
+    let mut tsk_bad_pri = Vec::new();
+    let mut p_bad = p_pub.clone();
+    p_bad.extend_from_slice(&bad_sec_255);
+    encode_new_format_packet(TAG_SECRET_KEY, &p_bad, &mut tsk_bad_pri).unwrap();
+    let ext_pri = run_paperkey6(&["extract"], Some(&tsk_bad_pri));
+    assert!(!ext_pri.status.success());
+    let ext_pri_err = String::from_utf8_lossy(&ext_pri.stderr);
+    assert!(
+        ext_pri_err.contains("255") && ext_pri_err.contains("RFC 9580"),
+        "unexpected stderr: {ext_pri_err}"
+    );
+
+    // 2. CLI extract rejects subkey with S2K usage 255.
+    let mut tsk_bad_sub = Vec::new();
+    let mut p_good = p_pub;
+    p_good.extend_from_slice(&good_sec);
+    let mut s_bad = s_pub;
+    s_bad.extend_from_slice(&bad_sec_255);
+    encode_new_format_packet(TAG_SECRET_KEY, &p_good, &mut tsk_bad_sub).unwrap();
+    encode_new_format_packet(TAG_SECRET_SUBKEY, &s_bad, &mut tsk_bad_sub).unwrap();
+    let ext_sub = run_paperkey6(&["extract"], Some(&tsk_bad_sub));
+    assert!(!ext_sub.status.success());
+    assert!(String::from_utf8_lossy(&ext_sub.stderr).contains("255"));
+
+    // 3. CLI inspect & restore both reject forged PK6 backups containing S2K usage 255
+    //    (in either primary or subkey, in both base16 and raw formats).
+    let forged_cases = [
+        Backup {
+            primary_fpr: p_fpr,
+            primary_secret: Some(Zeroizing::new(bad_sec_255.clone())),
+            subkeys: vec![],
+        },
+        Backup {
+            primary_fpr: p_fpr,
+            primary_secret: Some(Zeroizing::new(good_sec)),
+            subkeys: vec![SubkeyBackup {
+                fingerprint: s_fpr,
+                secret: Zeroizing::new(bad_sec_255),
+            }],
+        },
+    ];
+
+    for backup in &forged_cases {
+        let raw = backup.encode_raw().unwrap();
+        let b16 = backup.encode_base16(None).unwrap();
+
+        for payload in [raw.as_slice(), b16.as_bytes()] {
+            let insp = run_paperkey6(&["inspect"], Some(payload));
+            assert!(!insp.status.success());
+            let insp_err = String::from_utf8_lossy(&insp.stderr);
+            assert!(
+                insp_err.contains("255") && insp_err.contains("RFC 9580"),
+                "inspect stderr: {insp_err}"
+            );
+
+            let res = run_paperkey6(
+                &["restore", "--pubring", pub_file.to_str().unwrap()],
+                Some(payload),
+            );
+            assert!(!res.status.success());
+            let res_err = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                res_err.contains("255") && res_err.contains("RFC 9580"),
+                "restore stderr: {res_err}"
+            );
+        }
+    }
 }

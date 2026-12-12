@@ -1,4 +1,3 @@
-use crate::crc24::crc24;
 use crate::error::{Error, Result};
 
 pub const ARMOR_PRIVATE_KEY: &str = "PGP PRIVATE KEY BLOCK";
@@ -71,7 +70,7 @@ pub fn decode_armor(input: &[u8]) -> Result<Vec<u8>> {
 
     let end_marker = format!("-----END {label}-----");
     let mut b64_body = String::new();
-    let mut crc_line: Option<String> = None;
+    let mut seen_crc_line = false;
     let mut found_end = false;
 
     for line in &mut lines {
@@ -85,17 +84,16 @@ pub fn decode_armor(input: &[u8]) -> Result<Vec<u8>> {
                 "mismatched armor footer: expected '{end_marker}', got '{trimmed}'"
             )));
         }
-        if let Some(crc_b64) = trimmed.strip_prefix('=') {
-            if crc_line.is_some() {
-                return Err(Error::InvalidArmor("duplicate CRC-24 checksum line".into()));
-            }
-            crc_line = Some(crc_b64.to_string());
+        // RFC 9580 Section 6.1: an implementation MUST NOT reject an OpenPGP object when
+        // the optional CRC-24 footer is present, missing, malformed, or disagrees with the sum.
+        if trimmed.starts_with('=') {
+            seen_crc_line = true;
             continue;
         }
         if trimmed.is_empty() {
             continue;
         }
-        if crc_line.is_some() {
+        if seen_crc_line {
             return Err(Error::InvalidArmor(
                 "unexpected data after armor CRC-24 checksum line".into(),
             ));
@@ -116,28 +114,7 @@ pub fn decode_armor(input: &[u8]) -> Result<Vec<u8>> {
         }
     }
 
-    let decoded = base64_decode(&b64_body)?;
-
-    // Verify CRC-24 if present (optional in RFC 9580).
-    if let Some(crc_b64) = crc_line {
-        let crc_bytes = base64_decode(&crc_b64)?;
-        if crc_bytes.len() != 3 {
-            return Err(Error::InvalidArmor(format!(
-                "invalid armor CRC-24 length: expected 3 bytes, got {}",
-                crc_bytes.len()
-            )));
-        }
-        let expected =
-            ((crc_bytes[0] as u32) << 16) | ((crc_bytes[1] as u32) << 8) | (crc_bytes[2] as u32);
-        let actual = crc24(&decoded);
-        if expected != actual {
-            return Err(Error::InvalidArmor(format!(
-                "armor CRC-24 mismatch: expected {expected:06X}, got {actual:06X}"
-            )));
-        }
-    }
-
-    Ok(decoded)
+    base64_decode(&b64_body)
 }
 
 /// Encode raw binary OpenPGP packets into RFC 9580 ASCII Armor (without the deprecated CRC-24 line).
@@ -280,10 +257,10 @@ mod tests {
     }
 
     #[test]
-    fn test_armor_with_valid_and_invalid_crc() {
+    fn test_armor_ignores_valid_mismatched_and_malformed_crc_per_rfc9580() {
         let payload = b"hello openpgp";
         let b64 = base64_encode(payload);
-        let c = crc24(payload);
+        let c = crate::crc24::crc24(payload);
         let crc_bytes = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
         let crc_b64 = base64_encode(&crc_bytes);
 
@@ -292,9 +269,15 @@ mod tests {
         );
         assert_eq!(decode_armor(valid.as_bytes()).unwrap(), payload);
 
-        let bad = format!(
+        // RFC 9580 Section 6.1: MUST NOT reject mismatched or malformed CRC-24 footer.
+        let mismatched = format!(
             "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{b64}\n=AAAA\n-----END PGP PUBLIC KEY BLOCK-----\n"
         );
-        assert!(decode_armor(bad.as_bytes()).is_err());
+        assert_eq!(decode_armor(mismatched.as_bytes()).unwrap(), payload);
+
+        let malformed = format!(
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{b64}\n=!!!not-base64!!!\n-----END PGP PUBLIC KEY BLOCK-----\n"
+        );
+        assert_eq!(decode_armor(malformed.as_bytes()).unwrap(), payload);
     }
 }
