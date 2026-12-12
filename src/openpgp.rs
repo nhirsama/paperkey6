@@ -505,9 +505,11 @@ impl CertGrammarState {
                 ))),
             },
             CertGrammarState::AfterUser => match sig_type {
-                0x10..=0x13 | 0x30 => Ok(()), // User certifications or Certification revocation
+                // User certifications (0x10..=0x13), Certification Approval (0x16, 1PA3PC / sq approvals),
+                // or Certification revocation (0x30).
+                0x10..=0x13 | 0x16 | 0x30 => Ok(()),
                 other => Err(Error::InvalidPacket(format!(
-                    "invalid signature type 0x{other:02X} following User ID/Attribute (expected 0x10..=0x13 or 0x30 per RFC 9580 Section 10.1)"
+                    "invalid signature type 0x{other:02X} following User ID/Attribute (expected 0x10..=0x13, 0x16, or 0x30)"
                 ))),
             },
             CertGrammarState::AfterSubkey { has_binding_sig } => match sig_type {
@@ -834,14 +836,6 @@ pub fn extract_from_tsk(
                             format_fpr_compact(&fpr)
                         ));
                     } else {
-                        if prot.is_unencrypted() {
-                            if !opts.allow_unencrypted {
-                                return Err(Error::UnencryptedSecretKey {
-                                    fingerprint: format_fpr_compact(&fpr),
-                                });
-                            }
-                            has_unencrypted = true;
-                        }
                         if secret_tail.len() > u16::MAX as usize {
                             return Err(Error::SecretTooLarge {
                                 fingerprint: format_fpr_compact(&fpr),
@@ -866,14 +860,6 @@ pub fn extract_from_tsk(
                         format_fpr_compact(&fpr)
                     ));
                     continue;
-                }
-                if prot.is_unencrypted() {
-                    if !opts.allow_unencrypted {
-                        return Err(Error::UnencryptedSecretKey {
-                            fingerprint: format_fpr_compact(&fpr),
-                        });
-                    }
-                    has_unencrypted = true;
                 }
                 if secret_tail.len() > u16::MAX as usize {
                     return Err(Error::SecretTooLarge {
@@ -962,18 +948,26 @@ pub fn extract_from_tsk(
         return Err(Error::TooManySubkeys(subkeys.len()));
     }
 
-    // Re-evaluate whether any retained key is unencrypted (in case --key filtered out an unencrypted key).
-    if has_unencrypted {
-        let primary_unenc = primary_secret
-            .as_ref()
-            .and_then(|s| inspect_v6_secret_protection(s).ok())
-            .is_some_and(|p| p.is_unencrypted());
-        let subkey_unenc = subkeys.iter().any(|sk| {
-            inspect_v6_secret_protection(&sk.secret)
-                .ok()
-                .is_some_and(|p| p.is_unencrypted())
-        });
-        has_unencrypted = primary_unenc || subkey_unenc;
+    // Enforce unencrypted-key policy on the actually retained keys (after --primary-only / --key filtering).
+    if let Some(sec) = &primary_secret
+        && inspect_v6_secret_protection(sec)?.is_unencrypted()
+    {
+        if !opts.allow_unencrypted {
+            return Err(Error::UnencryptedSecretKey {
+                fingerprint: format_fpr_compact(&primary_fpr),
+            });
+        }
+        has_unencrypted = true;
+    }
+    for sk in &subkeys {
+        if inspect_v6_secret_protection(&sk.secret)?.is_unencrypted() {
+            if !opts.allow_unencrypted {
+                return Err(Error::UnencryptedSecretKey {
+                    fingerprint: format_fpr_compact(&sk.fingerprint),
+                });
+            }
+            has_unencrypted = true;
+        }
     }
 
     // Validate uniqueness of fingerprints.

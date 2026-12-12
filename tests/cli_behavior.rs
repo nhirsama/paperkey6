@@ -501,3 +501,43 @@ fn cli_restore_warns_on_stderr_for_unencrypted_secret_material() {
     assert!(enc_res.status.success());
     assert!(!String::from_utf8_lossy(&enc_res.stderr).contains("UNENCRYPTED"));
 }
+
+#[test]
+fn cli_key_filter_allows_extracting_encrypted_key_from_mixed_protection_tsk() {
+    // Primary is unencrypted (S2K usage 0), subkey is AEAD-encrypted.
+    let p_pub = make_v6_pub_body(27, &[0x11u8; 32]);
+    let s_pub = make_v6_pub_body(25, &[0x22u8; 32]);
+    let p_fpr = format_fpr_compact(&v6_fingerprint(&p_pub).unwrap());
+    let s_fpr = format_fpr_compact(&v6_fingerprint(&s_pub).unwrap());
+
+    let mut p_sec = p_pub;
+    p_sec.push(0); // unencrypted
+    p_sec.extend_from_slice(&[0xAAu8; 32]);
+
+    let mut s_sec = s_pub;
+    s_sec.extend_from_slice(&make_aead_secret_tail(0xBB, 32));
+
+    let bind_sig = make_v6_sig_body(0x18, 32);
+    let mut tsk = Vec::new();
+    encode_new_format_packet(TAG_SECRET_KEY, &p_sec, &mut tsk).unwrap();
+    encode_new_format_packet(TAG_SECRET_SUBKEY, &s_sec, &mut tsk).unwrap();
+    encode_new_format_packet(2, &bind_sig, &mut tsk).unwrap();
+
+    // Selecting ONLY the encrypted subkey via --key must succeed without --allow-unencrypted
+    // and emit no UNENCRYPTED warning.
+    let ok = run_paperkey6(&["extract", "--key", &s_fpr[..16], "-f", "raw"], Some(&tsk));
+    assert!(
+        ok.status.success(),
+        "expected encrypted --key extract to succeed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&ok.stderr).contains("UNENCRYPTED"));
+    let (backup, _) = decode_auto(&ok.stdout).unwrap();
+    assert!(backup.primary_secret.is_none());
+    assert_eq!(backup.subkeys.len(), 1);
+
+    // Selecting the unencrypted primary via --key must still fail without --allow-unencrypted.
+    let bad = run_paperkey6(&["extract", "--key", &p_fpr[..16], "-f", "raw"], Some(&tsk));
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unencrypted"));
+}
