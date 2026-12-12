@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use common::{TempDir, run_paperkey6, run_sq, sq_available};
+use common::{TempDir, require_all_clients, run_paperkey6, run_sq, sq_available};
 use paperkey6::armor::decode_maybe_armored;
 use paperkey6::format::{decode_auto, format_fpr_compact, format_fpr_grouped};
 use paperkey6::openpgp::{
@@ -138,10 +138,19 @@ fn probe_sop_client(bin: &str) -> Option<SopClient> {
 }
 
 fn discover_sop_clients() -> Vec<SopClient> {
-    ["rsop", "gosop", "sqop", "pgpainless-cli"]
+    let clients: Vec<SopClient> = ["rsop", "gosop", "sqop", "pgpainless-cli"]
         .iter()
         .filter_map(|&bin| probe_sop_client(bin))
-        .collect()
+        .collect();
+    if require_all_clients() {
+        for required in ["rsop", "gosop"] {
+            assert!(
+                clients.iter().any(|c| c.bin == required),
+                "PAPERKEY6_REQUIRE_ALL_CLIENTS is set, but `{required}` was not found in PATH"
+            );
+        }
+    }
+    clients
 }
 
 impl SopClient {

@@ -37,13 +37,29 @@ impl Drop for TempDir {
     }
 }
 
+/// Returns true when CI enforces that all external OpenPGP clients (`sq`, `rsop`, `gosop`)
+/// must be installed instead of silently skipping tests.
+pub fn require_all_clients() -> bool {
+    matches!(
+        std::env::var("PAPERKEY6_REQUIRE_ALL_CLIENTS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
 pub fn sq_available() -> bool {
-    Command::new("sq")
+    let ok = Command::new("sq")
         .arg("version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|s| s.success());
+    if !ok && require_all_clients() {
+        panic!("PAPERKEY6_REQUIRE_ALL_CLIENTS is set, but `sq` was not found in PATH");
+    }
+    ok
 }
 
 pub fn run_sq(args: &[&str]) -> Output {

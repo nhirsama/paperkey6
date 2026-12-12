@@ -1,0 +1,205 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      blackbox_cases:
+        description: "Number of deep sq coverage-guided black-box cases to run as release gate"
+        required: true
+        default: "200"
+        type: string
+      draft:
+        description: "Create GitHub Release as a draft instead of publishing immediately"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate version & tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read Cargo.toml version and verify tag does not exist
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid version in Cargo.toml: $VERSION" >&2
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Error: tag ${TAG} already exists on origin. Bump version in Cargo.toml first." >&2
+            exit 1
+          fi
+          echo "Preparing release ${TAG} at commit ${GITHUB_SHA}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  gate:
+    name: Release Gate (fmt + clippy + sq deep + rsop + gosop interop)
+    needs: prepare
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      CARGO_TERM_COLOR: always
+      PAPERKEY6_REQUIRE_ALL_CLIENTS: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain and OpenPGP v6 clients
+        run: |
+          pacman -Syu --noconfirm --needed rust sequoia-sq rsop gosop
+
+      - name: Print verified environment versions
+        run: |
+          rustc --version
+          cargo --version
+          sq version
+          rsop version --extended
+          gosop version --extended
+
+      - name: Check formatting & Clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Run standard + multi-client SOP interop test suite
+        run: cargo test -- --nocapture
+
+      - name: Run deep coverage-guided sq black-box suite
+        env:
+          PAPERKEY6_BB_CASES: ${{ inputs.blackbox_cases }}
+        run: cargo test --test sq_coverage_blackbox -- --ignored --nocapture
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: [prepare, gate]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: paperkey6
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: paperkey6
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: exe
+            bin: paperkey6.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl tools (Linux static binary)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Ensure Rust target is installed
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Verify static linkage on Linux musl
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          file "target/${{ matrix.target }}/release/paperkey6"
+          ! ldd "target/${{ matrix.target }}/release/paperkey6" 2>&1 | grep -q "=>"
+
+      - name: Package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="paperkey6-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
+          cp README.md README.zh-CN.md SPEC.md SPEC.zh-CN.md LICENSE-MIT "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Stage standalone executable (Windows)
+        if: matrix.archive == 'exe'
+        shell: pwsh
+        run: |
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "paperkey6-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.exe"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: paperkey6-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+
+  publish:
+    name: Tag & Publish GitHub Release
+    needs: [prepare, gate, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum paperkey6-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create and push annotated git tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "${GITHUB_SHA}" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            "$TAG"
+            dist/*
+            --title "paperkey6 ${TAG}"
+            --generate-notes
+          )
+          if [ "${{ inputs.draft }}" = "true" ]; then
+            ARGS+=(--draft)
+          fi
+          gh release create "${ARGS[@]}"
