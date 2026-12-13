@@ -45,7 +45,7 @@ If rows are missing or the length is unknown, use the original labels and explic
 ## 4. OpenPGP packet handling
 
 - **Algorithm-agnostic extraction without decryption.** Because OpenPGP v6 prefixes every secret key packet with its exact public key body, `paperkey6` works identically across Ed25519, X25519, ML-DSA, ML-KEM, SLH-DSA and future v6 algorithms. For AEAD-protected keys (`S2K usage = 253`), reattaching the verbatim secret tail to `pub` with its secret tag (`0xC5`/`0xC7`) preserves Associated Data (AAD) authentication without decrypting the key.
-- **Offline key stubs.** GNU dummy S2K stubs (`S2K usage = 254`, `S2K type = 101`, `"GNU" || 0x01`) are skipped during extraction; an offline primary key sets `bit_0(Flags) = 0`.
+- **Offline key stubs.** GNU private S2K stubs (`S2K usage` `253` or `254`, `S2K type = 101` with `"GNU"`, such as gnu-dummy or smartcard stubs) are skipped during extraction; an offline primary key sets `bit_0(Flags) = 0`.
 - **Strict certificate boundaries.** On restore, ignorable packets (Tag `10`, `12`, `21` and unknown non-critical tags `40..63`) are dropped; any other critical/non-certificate packet or multi-certificate keyring is rejected.
 - **RFC 9580 ASCII Armor.** Output omits the legacy `=CRC24` footer line per RFC 9580, while decoders accept an optional `=CRC24` line for compatibility.
 

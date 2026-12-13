@@ -1,3 +1,5 @@
+use zeroize::Zeroizing;
+
 use crate::error::{Error, Result};
 
 pub const ARMOR_PRIVATE_KEY: &str = "PGP PRIVATE KEY BLOCK";
@@ -69,7 +71,7 @@ pub fn decode_armor(input: &[u8]) -> Result<Vec<u8>> {
     }
 
     let end_marker = format!("-----END {label}-----");
-    let mut b64_body = String::new();
+    let mut b64_body = Zeroizing::new(String::new());
     let mut seen_crc_line = false;
     let mut found_end = false;
 
@@ -119,7 +121,7 @@ pub fn decode_armor(input: &[u8]) -> Result<Vec<u8>> {
 
 /// Encode raw binary OpenPGP packets into RFC 9580 ASCII Armor (without the deprecated CRC-24 line).
 pub fn encode_armor(label: &str, data: &[u8]) -> String {
-    let b64 = base64_encode(data);
+    let b64 = Zeroizing::new(base64_encode(data));
     let mut out = String::with_capacity(b64.len() + b64.len() / 64 + 128);
     out.push_str("-----BEGIN ");
     out.push_str(label);
@@ -159,7 +161,11 @@ pub fn base64_encode(data: &[u8]) -> String {
 }
 
 pub fn base64_decode(s: &str) -> Result<Vec<u8>> {
-    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let bytes = Zeroizing::new(
+        s.bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<u8>>(),
+    );
     if bytes.is_empty() {
         return Ok(Vec::new());
     }

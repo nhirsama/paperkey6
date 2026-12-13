@@ -44,7 +44,7 @@ pub struct Base16Meta {
 /// metadata observed while decoding a Base16 backup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
-    /// Line labels (e.g. `"04"`, `"P01"`, or physical line number in Mode 2) where 1 byte was
+    /// Line labels (e.g. `"04"`, `"P01"`, or physical line number for unnumbered input) where 1 byte was
     /// auto-corrected in place by per-line `RS(L+3, L)`.
     pub byte_corrected_lines: Vec<String>,
     /// `(line_label, erased_bytes)` where `1..=3` `?`/`??` byte erasures were recovered per-line.
@@ -59,10 +59,12 @@ pub struct RecoveryReport {
     /// whose content matches the recovered data rows.
     pub usable_parity_lines: Vec<usize>,
     /// Sorted 1-based indices of cross-line parity lines that failed per-line RS decoding (or were
-    /// downgraded in Stage-2 fallback).
+    /// excluded on the anti-miscorrection retry).
     pub damaged_parity_lines: Vec<usize>,
     /// Only some supplied data rows carried an RS suffix.
     pub partial_per_line_rs: bool,
+    /// Printed zero-padded width of data line labels (e.g. `2` for `01..99`, `3` for `001..100`).
+    pub data_label_width: usize,
 }
 
 impl RecoveryReport {
@@ -604,25 +606,63 @@ fn printed_row_count(line: &str) -> Option<usize> {
         .strip_suffix(" octets")?
         .parse()
         .ok()?;
-    let range = fields.next()?.split_whitespace().next()?;
+    let range_field = fields.next()?.trim();
+    let range_field = range_field
+        .strip_prefix("Data:")
+        .unwrap_or(range_field)
+        .trim();
+    let range = range_field.split_whitespace().next()?;
     let (start, end) = range.split_once("..")?;
     let n: usize = end.parse().ok()?;
     (start.parse::<usize>().ok()? == 1 && n == bytes.div_ceil(16) && (4..MAX_RS_ROWS).contains(&n))
         .then_some(n)
 }
 
-fn find_parity_start(stream: &str) -> usize {
+fn is_parity_colon(bytes: &[u8], colon: usize) -> bool {
+    let mut k = colon;
+    while k > 0 && bytes[k - 1].is_ascii_digit() {
+        k -= 1;
+    }
+    k < colon && k > 0 && matches!(bytes[k - 1], b'P' | b'p')
+}
+
+fn find_parity_start(stream: &str, separated_after: &[bool]) -> usize {
     let bytes = stream.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
-        if matches!(b, b'P' | b'p') {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 && bytes.get(j) == Some(&b':') {
-                return i;
+        if !matches!(b, b'P' | b'p') {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == i + 1 || bytes.get(j) != Some(&b':') {
+            continue;
+        }
+        // Any later colon in the stream must also be a parity label; a bare data
+        // label after this point means 'P' was a typo inside a data row.
+        let later_colons_are_parity = bytes[j + 1..]
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c == b':')
+            .all(|(off, _)| is_parity_colon(bytes, j + 1 + off));
+        if !later_colons_are_parity {
+            continue;
+        }
+        // If 'P' was separated from the following digits by whitespace/newline and the
+        // preceding row body has an odd digit count, 'P' was a trailing typo on that row.
+        if separated_after[i]
+            && let Some(prev_colon) = bytes[..i].iter().rposition(|&c| c == b':')
+        {
+            let prev_digits = bytes[prev_colon + 1..i]
+                .iter()
+                .filter(|&&c| c != b'*')
+                .count();
+            if prev_digits % 2 != 0 {
+                continue;
             }
         }
+        return i;
     }
     stream.len()
 }
@@ -632,6 +672,7 @@ pub fn decode_base16_to_raw_with_report(
     text: &str,
 ) -> Result<(Zeroizing<Vec<u8>>, RecoveryReport)> {
     let mut stream = Zeroizing::new(String::with_capacity(text.len()));
+    let mut separated_after = Vec::with_capacity(text.len());
     let mut ends = Vec::new();
     let mut printed_n = None;
     for (i, line) in text.lines().enumerate() {
@@ -639,7 +680,17 @@ pub fn decode_base16_to_raw_with_report(
         if line.starts_with('#') {
             printed_n = printed_n.or_else(|| printed_row_count(line));
         } else if !line.is_empty() {
-            stream.extend(line.chars().filter(|&c| !is_transparent(c)));
+            let mut chars = line.chars().peekable();
+            while let Some(c) = chars.next() {
+                if is_transparent(c) {
+                    continue;
+                }
+                let start = stream.len();
+                stream.push(c);
+                let sep = chars.peek().is_none_or(|&next| is_transparent(next));
+                separated_after.resize(stream.len(), sep);
+                debug_assert!(stream.len() > start);
+            }
             ends.push((stream.len(), i + 1));
         }
     }
@@ -648,8 +699,8 @@ pub fn decode_base16_to_raw_with_report(
             "no base16 data lines found in input".into(),
         ));
     }
-    let (data, parity) = stream.split_at(find_parity_start(&stream));
-    let parity_records = parity_records(parity)?;
+    let (data, parity) = stream.split_at(find_parity_start(&stream, &separated_after));
+    let (parity_records, p_width) = parity_records(parity)?;
     let marked = stream.contains('*');
     let numbered = data.contains(':');
     let (records, mode) = if numbered || data.is_empty() {
@@ -686,6 +737,7 @@ pub fn decode_base16_to_raw_with_report(
         &parity_records,
         mode,
         data.find(':').unwrap_or(0),
+        p_width,
         printed_n,
     )
 }
@@ -695,6 +747,7 @@ fn decode_records(
     parity_records: &[Record<'_>],
     mode: Suffixes,
     width: usize,
+    p_width: usize,
     printed_n: Option<usize>,
 ) -> Result<(Zeroizing<Vec<u8>>, RecoveryReport)> {
     let numbered = width > 0;
@@ -769,12 +822,14 @@ fn decode_records(
             let (parsed, _) = parse_record(row, mode, true)?;
             parity_rows.push((row.seq, parsed));
         }
-        return recover_with_parity(data_map, parity_rows, printed_n, width, report);
+        return recover_with_parity(data_map, parity_rows, printed_n, width, p_width, report);
     }
     if !errors.is_empty() {
         return Err(build_multi_line_error(errors));
     }
-    if let Some(len) = expected_raw_length(|i| raw.get(i).copied()) {
+    if raw.starts_with(&MAGIC_V1)
+        && let Some(len) = expected_raw_length(|i| raw.get(i).copied())
+    {
         let n = len.div_ceil(16);
         if raw.len() != len {
             if !numbered {
@@ -829,7 +884,7 @@ fn parse_label(label: &str, location: usize) -> Result<usize> {
     ))
 }
 
-fn parity_records(parity: &str) -> Result<Vec<Record<'_>>> {
+fn parity_records(parity: &str) -> Result<(Vec<Record<'_>>, usize)> {
     let mut parity_records = Vec::new();
     let mut seen = HashSet::new();
     let mut p_width = None;
@@ -855,7 +910,7 @@ fn parity_records(parity: &str) -> Result<Vec<Record<'_>>> {
         });
     }
 
-    Ok(parity_records)
+    Ok((parity_records, p_width.unwrap_or(2)))
 }
 
 // Fixed-width labels let a colon delimit the next row even after all whitespace is removed.
@@ -1107,36 +1162,58 @@ fn expected_raw_length(get: impl Fn(usize) -> Option<u8>) -> Option<usize> {
     (count > 0).then_some(pos)
 }
 
-fn recover_with_parity(
-    mut data: BTreeMap<usize, ParsedLine>,
-    mut parity: Vec<(usize, ParsedLine)>,
+fn wrap_parity_error(err: Error) -> Error {
+    match err {
+        Error::ChecksumMismatch { .. } | Error::InvalidFormat(_) => Error::InvalidFormat(format!(
+            "reconstruction failed: {err}\nhint: check the row labels and that all pages belong to the same backup"
+        )),
+        other => other,
+    }
+}
+
+enum ParityAttemptError {
+    BeforeSolve(Error),
+    AfterSolve(Error),
+}
+
+impl ParityAttemptError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::BeforeSolve(e) | Self::AfterSolve(e) => e,
+        }
+    }
+}
+
+type RecoveredRows = (Zeroizing<Vec<u8>>, Vec<[u8; 16]>);
+type ParityAttemptResult = std::result::Result<(usize, RecoveredRows), ParityAttemptError>;
+
+fn resolve_and_solve(
+    data: &BTreeMap<usize, ParsedLine>,
+    parity: &[(usize, ParsedLine)],
     printed_n: Option<usize>,
     width: usize,
-    mut report: RecoveryReport,
-) -> Result<(Zeroizing<Vec<u8>>, RecoveryReport)> {
-    let max_seen = data.keys().next_back().copied().unwrap_or(0);
-    let max_p = parity.iter().map(|(p, _)| *p).max().unwrap();
-    if max_seen > MAX_RS_ROWS - max_p {
-        return Err(line_error(
-            1,
-            "data and parity labels exceed the 255-row limit",
-        ));
-    }
+    p_width: usize,
+    max_seen: usize,
+    max_p: usize,
+) -> ParityAttemptResult {
     let row1_autocorrected = matches!(
         data.get(&1),
         Some(ParsedLine::Repaired(_, RsLineStatus::ByteCorrected { .. }))
     );
     let length = expected_raw_length(|i| data.get(&(i / 16 + 1))?.bytes()?.get(i % 16).copied())
         .filter(|&l| {
+            let valid_magic = data
+                .get(&1)
+                .and_then(ParsedLine::bytes)
+                .is_some_and(|h| h.starts_with(&MAGIC_V1));
+            if !valid_magic {
+                return false;
+            }
             if !row1_autocorrected {
                 return true;
             }
             let n = l.div_ceil(16);
-            data.get(&1)
-                .and_then(ParsedLine::bytes)
-                .is_some_and(|h| h.starts_with(&MAGIC_V1))
-                && (4..=MAX_RS_ROWS - max_p).contains(&n)
-                && n >= max_seen
+            (4..=MAX_RS_ROWS - max_p).contains(&n) && n >= max_seen
         });
     let short_final = data
         .get(&max_seen)
@@ -1147,70 +1224,109 @@ fn recover_with_parity(
         .or_else(|| short_final.then_some(max_seen))
         .or(printed_n);
     let Some(n) = extent else {
-        return Err(build_parity_recovery_error(&data, &parity, None));
+        return Err(ParityAttemptError::BeforeSolve(
+            build_parity_recovery_error(data, parity, None, p_width),
+        ));
     };
     if n < 4 || n + max_p > MAX_RS_ROWS || n < max_seen {
-        return Err(line_error(
+        return Err(ParityAttemptError::BeforeSolve(line_error(
             1,
             format!("expected {n} data lines; check data and parity labels"),
-        ));
+        )));
     }
     if width != 0 && width != label_width(n) {
-        return Err(line_error(
+        return Err(ParityAttemptError::BeforeSolve(line_error(
             1,
             format!("expected {} digits per data label", label_width(n)),
-        ));
+        )));
     }
     if width == 0 && !data.is_empty() && data.len() != n {
-        return Err(line_error(
+        return Err(ParityAttemptError::BeforeSolve(line_error(
             1,
             "retain the original data line numbers to locate missing rows",
-        ));
-    }
-    for (&seq, row) in &mut data {
-        if seq < n
-            && let Some(b) = row.bytes()
-            && b.len() != 16
-        {
-            *row = ParsedLine::Damaged(format!(
-                "short non-final data line ({} bytes; expected 16)",
-                b.len()
-            ));
-        }
+        )));
     }
 
-    let present_usable = data.values().filter(|r| r.bytes().is_some()).count();
+    let present_usable = data
+        .iter()
+        .filter(|&(&seq, row)| row.bytes().is_some_and(|b| seq == n || b.len() == 16))
+        .count();
     let missing = n - present_usable;
     let usable_parity_count = parity.iter().filter(|(_, r)| r.bytes().is_some()).count();
     if usable_parity_count < missing {
-        return Err(build_parity_recovery_error(&data, &parity, Some(n)));
+        return Err(ParityAttemptError::BeforeSolve(
+            build_parity_recovery_error(data, parity, Some(n), p_width),
+        ));
     }
 
-    let first = solve_rows(n, &data, &parity);
-    let result = match first {
-        Err(_)
-            if data.values().chain(parity.iter().map(|(_, r)| r)).any(|r| {
-                matches!(
-                    r,
-                    ParsedLine::Repaired(_, RsLineStatus::ByteCorrected { .. })
-                )
-            }) =>
+    let recovered = solve_rows(n, data, parity, p_width).map_err(ParityAttemptError::AfterSolve)?;
+    Ok((n, recovered))
+}
+
+fn recover_with_parity(
+    mut data: BTreeMap<usize, ParsedLine>,
+    mut parity: Vec<(usize, ParsedLine)>,
+    printed_n: Option<usize>,
+    width: usize,
+    p_width: usize,
+    mut report: RecoveryReport,
+) -> Result<(Zeroizing<Vec<u8>>, RecoveryReport)> {
+    let max_seen = data.keys().next_back().copied().unwrap_or(0);
+    let max_p = parity.iter().map(|(p, _)| *p).max().unwrap();
+    if max_seen > MAX_RS_ROWS - max_p {
+        return Err(line_error(
+            1,
+            "data and parity labels exceed the 255-row limit",
+        ));
+    }
+
+    let has_byte_corrected = data.values().chain(parity.iter().map(|(_, r)| r)).any(|r| {
+        matches!(
+            r,
+            ParsedLine::Repaired(_, RsLineStatus::ByteCorrected { .. })
+        )
+    });
+    let row1_autocorrected = matches!(
+        data.get(&1),
+        Some(ParsedLine::Repaired(_, RsLineStatus::ByteCorrected { .. }))
+    );
+
+    let first = resolve_and_solve(&data, &parity, printed_n, width, p_width, max_seen, max_p);
+    let (n, (raw, rows)) = match first {
+        Ok(ok) => ok,
+        Err(first_err)
+            if has_byte_corrected
+                && (matches!(first_err, ParityAttemptError::AfterSolve(_))
+                    || row1_autocorrected) =>
         {
-            // Retry any failed reconstruction/verification once without automatically corrected
-            // rows (known `?` erasures are not guesses).
+            // Retry once without automatically corrected rows (known `?` erasures are not guesses),
+            // repeating the full extent determination and reconstruction procedure.
             for row in data.values_mut().chain(parity.iter_mut().map(|(_, r)| r)) {
                 row.discard_correction();
             }
-            report.used_fallback = true;
-            solve_rows(n, &data, &parity)
+            match resolve_and_solve(&data, &parity, printed_n, width, p_width, max_seen, max_p) {
+                Ok(ok) => {
+                    report.used_fallback = true;
+                    ok
+                }
+                Err(retry_err) => {
+                    let err = match first_err {
+                        ParityAttemptError::AfterSolve(_) => retry_err.into_error(),
+                        ParityAttemptError::BeforeSolve(orig) => {
+                            if matches!(retry_err, ParityAttemptError::AfterSolve(_)) {
+                                retry_err.into_error()
+                            } else {
+                                orig
+                            }
+                        }
+                    };
+                    return Err(wrap_parity_error(err));
+                }
+            }
         }
-        other => other,
+        Err(err) => return Err(wrap_parity_error(err.into_error())),
     };
-    let (raw, rows) = result.map_err(|err| match err {
-        Error::ChecksumMismatch { .. } | Error::InvalidFormat(_) =>
-            Error::InvalidFormat(format!("reconstruction failed: {err}\nhint: check the row labels and that all pages belong to the same backup")),
-        _ => err,
-    })?;
+
     let mut mismatched = Vec::new();
     for (seq, row) in &parity {
         if let Some(b) = row.bytes() {
@@ -1231,33 +1347,46 @@ fn recover_with_parity(
     }
     report.usable_parity_lines.sort_unstable();
     report.damaged_parity_lines.sort_unstable();
+    let d_width = label_width(n);
+    report.data_label_width = d_width;
+    let rep_p_width = p_width.max(label_width(max_p));
     for seq in 1..=n {
         match data.get(&seq) {
             None | Some(ParsedLine::Damaged(_)) => report.parity_recovered_lines.push(seq),
+            Some(ParsedLine::Clean(b) | ParsedLine::Repaired(b, _)) if seq < n && b.len() != 16 => {
+                report.parity_recovered_lines.push(seq);
+            }
             Some(ParsedLine::Repaired(_, status)) => {
-                record_line_status(&mut report, &format!("{seq:0width$}"), *status)
+                let label = if width == 0 {
+                    format!("{seq}")
+                } else {
+                    format!("{seq:0d_width$}")
+                };
+                record_line_status(&mut report, &label, *status);
             }
             _ => {}
         }
     }
     for (p, row) in parity {
         if let ParsedLine::Repaired(_, status) = row {
-            record_line_status(&mut report, &format!("P{p:02}"), status);
+            record_line_status(&mut report, &format!("P{p:0rep_p_width$}"), status);
         }
     }
     Ok((raw, report))
 }
 
-type RecoveredRows = (Zeroizing<Vec<u8>>, Vec<[u8; 16]>);
-
 fn solve_rows(
     n: usize,
     data: &BTreeMap<usize, ParsedLine>,
     parity: &[(usize, ParsedLine)],
+    p_width: usize,
 ) -> Result<RecoveredRows> {
     let mut present = Vec::new();
     for (&seq, row) in data {
         if let Some(bytes) = row.bytes() {
+            if seq < n && bytes.len() != 16 {
+                continue;
+            }
             let mut padded = [0; 16];
             padded[..bytes.len()].copy_from_slice(bytes);
             present.push((seq - 1, padded));
@@ -1270,7 +1399,7 @@ fn solve_rows(
         .take(missing)
         .collect();
     if equations.len() != missing {
-        return Err(build_parity_recovery_error(data, parity, Some(n)));
+        return Err(build_parity_recovery_error(data, parity, Some(n), p_width));
     }
     let rows = rs_recover_data_rows(n, &present, &equations).map_err(|s| line_error(1, s))?;
     let mut raw = Zeroizing::new(rows.as_flattened().to_vec());
@@ -1298,17 +1427,18 @@ fn solve_rows(
 
 fn build_incomplete_backup_error(found_lines: usize, expected_lines: usize) -> Error {
     let first_missing = found_lines + 1;
+    let w = label_width(expected_lines);
     let mut reason =
         format!("incomplete backup: expected {expected_lines} data lines, found {found_lines}");
     let missing = expected_lines - found_lines;
     if missing <= 8 {
         for seq in first_missing..=expected_lines {
-            let _ = write!(reason, "\n  line {seq:02}: missing");
+            let _ = write!(reason, "\n  line {seq:0w$}: missing");
         }
     } else {
         let _ = write!(
             reason,
-            "\n  lines {first_missing:02}..{expected_lines:02}: missing ({missing} lines)"
+            "\n  lines {first_missing:0w$}..{expected_lines:0w$}: missing ({missing} lines)"
         );
     }
     line_error(first_missing, reason)
@@ -1462,6 +1592,7 @@ fn build_parity_recovery_error(
     data_map: &BTreeMap<usize, ParsedLine>,
     parity_map: &[(usize, ParsedLine)],
     extent: Option<usize>,
+    p_width: usize,
 ) -> Error {
     let mut usable_parity: Vec<usize> = Vec::new();
     let mut damaged_parity: Vec<(usize, String)> = Vec::new();
@@ -1476,6 +1607,9 @@ fn build_parity_recovery_error(
     let max_seen_data = data_map.keys().next_back().copied().unwrap_or(0);
     let scan_end = extent.unwrap_or(max_seen_data.max(4));
     let trailing_unknown = extent.is_none();
+    let d_w = label_width(scan_end);
+    let max_p = parity_map.iter().map(|(p, _)| *p).max().unwrap_or(1);
+    let p_w = p_width.max(label_width(max_p));
 
     let mut data_issues: Vec<(usize, String)> = Vec::new();
     for seq in 1..=scan_end {
@@ -1506,11 +1640,11 @@ fn build_parity_recovery_error(
         let gap = bad_count - usable_count;
         let bad_labels: Vec<String> = data_issues
             .iter()
-            .map(|(seq, _)| format!("{seq:02}"))
+            .map(|(seq, _)| format!("{seq:0d_w$}"))
             .collect();
         let count_prefix = if trailing_unknown { "at least " } else { "" };
         let list_suffix = if trailing_unknown {
-            format!("; trailing lines after {scan_end:02} may also be missing")
+            format!("; trailing lines after {scan_end:0d_w$} may also be missing")
         } else {
             String::new()
         };
@@ -1529,13 +1663,13 @@ fn build_parity_recovery_error(
             );
         }
         for (seq, reason) in &data_issues {
-            let _ = write!(msg, "\n  line {seq:02}: {reason}");
+            let _ = write!(msg, "\n  line {seq:0d_w$}: {reason}");
         }
         for (p_seq, reason) in &damaged_parity {
-            let _ = write!(msg, "\n  line P{p_seq:02}: {reason}");
+            let _ = write!(msg, "\n  line P{p_seq:0p_w$}: {reason}");
         }
         let trailing_note = if trailing_unknown {
-            format!(" (plus any missing trailing lines after {scan_end:02})")
+            format!(" (plus any missing trailing lines after {scan_end:0d_w$})")
         } else {
             String::new()
         };
@@ -1586,16 +1720,17 @@ pub fn format_parity_index_list(indices: &[usize]) -> String {
     if indices.is_empty() {
         return String::new();
     }
+    let w = indices.iter().copied().max().map_or(2, label_width);
     if indices.len() == 1 {
-        return format!("P{:02}", indices[0]);
+        return format!("P{:0w$}", indices[0]);
     }
     let is_contiguous = indices.windows(2).all(|w| w[1] == w[0] + 1);
     if is_contiguous && indices.len() >= 3 {
-        format!("P{:02}..P{:02}", indices[0], indices[indices.len() - 1])
+        format!("P{:0w$}..P{:0w$}", indices[0], indices[indices.len() - 1])
     } else {
         indices
             .iter()
-            .map(|n| format!("P{n:02}"))
+            .map(|n| format!("P{n:0w$}"))
             .collect::<Vec<_>>()
             .join(", ")
     }

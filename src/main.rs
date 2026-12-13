@@ -295,10 +295,11 @@ fn format_recovery_summary(report: &RecoveryReport) -> String {
         ));
     }
     if !report.parity_recovered_lines.is_empty() {
+        let w = report.data_label_width.max(2);
         let items: Vec<String> = report
             .parity_recovered_lines
             .iter()
-            .map(|n| format!("{n:02}"))
+            .map(|n| format!("{n:0w$}"))
             .collect();
         parts.push(format!(
             "reconstructed missing/damaged line(s) {} via RS parity",
