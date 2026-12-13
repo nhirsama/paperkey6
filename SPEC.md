@@ -12,6 +12,8 @@ Choose only the part(s) matching the condition of your paper backup:
 
 **Notation**: `||` = octet concatenation; `|X|` = octet length of `X`; `BE16(x)`, `BE32(x)` = 2- and 4-octet big-endian unsigned integers; `MSB_64(X)` = leftmost 8 octets of `X`; `XOR` = bitwise exclusive-OR.
 
+**Compatibility**: `PK6 v1` is stable; future major versions of `paperkey6` maintain backward compatibility with backups from earlier releases.
+
 ---
 
 ## Part 1: Core Format & Minimal Recovery
