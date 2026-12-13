@@ -197,9 +197,9 @@ fn cli_key_filter_validation_and_formatted_prefixes() {
     // Formatted lowercase prefix with spaces and colons must work.
     let formatted_filter = format!(
         "{}:{}:{}",
-        &pri_hex[0..4].to_lowercase(),
+        pri_hex[0..4].to_lowercase(),
         &pri_hex[4..8],
-        &pri_hex[8..12].to_lowercase()
+        pri_hex[8..12].to_lowercase()
     );
     let ok = run_paperkey6(
         &["extract", "--key", &formatted_filter, "-f", "raw"],

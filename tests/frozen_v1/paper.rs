@@ -353,6 +353,60 @@ fn known_nibble_conflict_and_miscorrection_need_independent_parity() {
 }
 
 #[test]
+fn locally_valid_wrong_header_needs_explicit_omission() {
+    // Adding g(x) makes a different valid codeword, not a local repair.
+    let change_codeword = |body: &mut String| {
+        for (i, mask) in [1, 7, 14, 8].into_iter().enumerate() {
+            flip(body, 15 + i, mask);
+        }
+    };
+    let paper = PRIMARY.paper();
+    let range = paper.lines().find(|l| l.starts_with("# Keys:")).unwrap();
+    let mut lines = rows(&paper);
+    change_codeword(&mut lines[0].1); // final digest byte and all three suffix bytes
+    let cert = PRIMARY.cert();
+    for (lost, reason) in [(0, "checksum mismatch"), (1 << 8, "padding")] {
+        let text = omit(&lines[..11], lost);
+        for args in [&["inspect"][..], &["restore", "-B", "-p", &cert]] {
+            let msg = reject(args, text.as_bytes());
+            assert!(msg.contains(reason), "{msg}");
+            assert!(
+                msg.contains("omit line 01") && msg.contains("# Keys:"),
+                "{msg}"
+            );
+        }
+        // Only the user can decide to discard a locally valid header.
+        let retry = format!("{range}\n{}", omit(&lines[..11], lost | 1));
+        PRIMARY.restore(retry.as_bytes());
+    }
+
+    // No parity, no spare equation, or the only supplied parity row is damaged.
+    let mut damaged = lines[..10].to_vec();
+    damaged[9].1.replace_range(..8, "????????");
+    for text in [
+        render(&lines[..9]),
+        omit(&lines[..10], 1 << 8),
+        render(&damaged),
+    ] {
+        let msg = reject(&["inspect"], text.as_bytes());
+        assert!(!msg.contains("omit line"), "{msg}");
+    }
+    // A header already reconstructed from parity cannot be omitted again.
+    change_codeword(&mut lines[1].1);
+    let msg = reject(&["inspect"], render(&lines[1..]).as_bytes());
+    assert!(
+        msg.contains("checksum mismatch") && !msg.contains("omit line"),
+        "{msg}"
+    );
+
+    let large = include_str!("../fixtures/v1/rsa2k.txt");
+    let mut lines = rows(large);
+    change_codeword(&mut lines[0].1);
+    let msg = reject(&["inspect"], render(&lines).as_bytes());
+    assert!(msg.contains("omit line 001"), "{msg}");
+}
+
+#[test]
 fn conflicting_parity_is_rejected_in_either_order() {
     let paper = CV.paper();
     let mut lines = rows(&paper);

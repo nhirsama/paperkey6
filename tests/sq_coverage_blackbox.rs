@@ -2009,7 +2009,7 @@ fn execute_and_verify(scenario: &Scenario, case_id: usize) -> Result<RunOutcome,
             expected_subkey_fprs.insert(sub.fpr.clone());
             selected_has_unencrypted = sub.unencrypted;
             // Format prefix with lowercase & colons to exercise filter normalization too.
-            let prefix = format!("{}:{}", &sub.fpr[0..8].to_lowercase(), &sub.fpr[8..16]);
+            let prefix = format!("{}:{}", sub.fpr[0..8].to_lowercase(), &sub.fpr[8..16]);
             extract_filter_args.extend(["--key".into(), prefix]);
         }
         ExtractSelection::MixedSubset => {

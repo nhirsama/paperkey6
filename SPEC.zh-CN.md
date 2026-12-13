@@ -190,7 +190,7 @@ sq key import secret.pgp
   $$C(x) = \sum_{i=0}^{n-1} c_i x^{n - 1 - i} = D(x) \cdot x^3 + P(x)$$
 - **生成多项式**：$g(x) = (x - 1)(x - 2)(x - 4) = x^3 + \text{0x07}\,x^2 + \text{0x0E}\,x + \text{0x08}$。
 - **编码**：$P(x) = (D(x) \cdot x^3) \bmod g(x)$，满足 $C(1) = C(2) = C(4) = 0$。
-- **伴随式**（Horner 求值）：$S_k = C(\alpha^k)$，$k \in \{0, 1, 2\}$（$\alpha^0 = 1, \alpha^1 = 2, \alpha^2 = 4$）。当且仅当 $S_0 = S_1 = S_2 = 0$ 时该行无误。
+- **伴随式**（Horner 求值）：$S_k = C(\alpha^k)$，$k \in \{0, 1, 2\}$（$\alpha^0 = 1, \alpha^1 = 2, \alpha^2 = 4$）。若 $S_0 = S_1 = S_2 = 0$，该行是合法码字，行内校验未检测到错误。仍须按 1.2 节校验整份备份。
 - **单字节未知错误纠正**（行内无 `?` 标记）：
   - 要求 $S_0, S_1, S_2$ 均非零；在 $\text{GF}(2^8)$ 中计算 $X = S_1 / S_0$。
   - 验证 $S_1 \cdot X = S_2$ 且 $e = \log_\alpha(X) < n$，否则判定为不可纠。

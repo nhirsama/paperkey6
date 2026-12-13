@@ -190,7 +190,7 @@ The 3-octet suffix $(p_0, p_1, p_2)$ on every line of $L$ payload octets ($1 \le
   $$C(x) = \sum_{i=0}^{n-1} c_i x^{n - 1 - i} = D(x) \cdot x^3 + P(x)$$
 - **Generator polynomial**: $g(x) = (x - 1)(x - 2)(x - 4) = x^3 + \text{0x07}\,x^2 + \text{0x0E}\,x + \text{0x08}$.
 - **Encoding**: $P(x) = (D(x) \cdot x^3) \bmod g(x)$, so $C(1) = C(2) = C(4) = 0$.
-- **Syndromes** (Horner's method): $S_k = C(\alpha^k)$ for $k \in \{0, 1, 2\}$ ($\alpha^0 = 1, \alpha^1 = 2, \alpha^2 = 4$). The line is valid iff $S_0 = S_1 = S_2 = 0$.
+- **Syndromes** (Horner's method): $S_k = C(\alpha^k)$ for $k \in \{0, 1, 2\}$ ($\alpha^0 = 1, \alpha^1 = 2, \alpha^2 = 4$). If $S_0 = S_1 = S_2 = 0$, the row is a valid codeword: the per-row check detected no error. Still verify the whole backup per Section 1.2.
 - **1-octet unknown error** (no `?` marks):
   - Require $S_0, S_1, S_2$ all non-zero. Let $X = S_1 / S_0$ in $\text{GF}(2^8)$.
   - Verify $S_1 \cdot X = S_2$ and $e = \log_\alpha(X) < n$; otherwise the line is uncorrectable.
