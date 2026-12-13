@@ -56,10 +56,16 @@ pub struct RecoveryReport {
     pub used_fallback: bool,
     /// True when the decoded base16 input carried per-line `RS(L+3, L)` protection (Modes 1 & 2).
     pub has_per_line_rs: bool,
-    /// Sorted 1-based indices of usable cross-line Cauchy RS parity lines (`P01..PK`) present.
+    /// Sorted 1-based indices of verified usable cross-line Cauchy RS parity lines (`P01..PK`)
+    /// whose content matches the recovered data rows.
     pub usable_parity_lines: Vec<usize>,
-    /// Sorted 1-based indices of damaged/unusable cross-line parity lines present in the input.
+    /// Sorted 1-based indices of cross-line parity lines that failed per-line RS decoding (or were
+    /// downgraded in Stage-2 fallback).
     pub damaged_parity_lines: Vec<usize>,
+    /// Sorted 1-based indices of cross-line parity lines that passed per-line RS decoding but did
+    /// not match the recomputed Cauchy parity for the recovered data (e.g. swapped labels or rows
+    /// from a different backup).
+    pub mismatched_parity_lines: Vec<usize>,
 }
 
 impl RecoveryReport {
@@ -324,13 +330,24 @@ impl Backup {
         if has_encrypted {
             let _ = writeln!(
                 out,
-                "# Passphrase hint: ________________________________________"
+                "# Date: ____________ | Passphrase hint: ______________________________"
             );
         }
         let _ = writeln!(
             out,
             "# Restore: paperkey6 restore --pubring <PUB.asc> --secrets <FILE> -o sec.asc"
         );
+        if parity_lines > 0 {
+            let _ = writeln!(
+                out,
+                "# Damaged? Use '?' for illegible hex (up to 3 octets/line) or omit lost lines."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "# Damaged? Use '?' for illegible hex digits (up to 3 octets/line)."
+            );
+        }
         let _ = writeln!(out);
 
         let mut line_no = 1usize;
@@ -1087,16 +1104,35 @@ fn try_reconstruct_with_parity(
         };
 
         if Backup::decode_raw(&padded_raw[..exact_len]).is_ok() {
+            // Recompute every present parity row from the verified recovered data so `usable_parity_lines`
+            // only counts parity rows that genuinely match this backup (catching swapped labels or
+            // rows copied from a different backup).
+            let mut verified_parity_lines: Vec<usize> = Vec::new();
+            let mut mismatched_parity_lines: Vec<usize> = Vec::new();
             let usable_parity_set: HashSet<usize> =
                 usable_parity.iter().map(|&(j, _, _)| j + 1).collect();
+            for &(j, row, _) in &usable_parity {
+                let p_seq = j + 1;
+                if j < MAX_RS_ROWS
+                    && (MAX_RS_ROWS - j) >= n
+                    && rs_encode_parity_row(&recovered_rows, j) == row
+                {
+                    verified_parity_lines.push(p_seq);
+                } else {
+                    mismatched_parity_lines.push(p_seq);
+                }
+            }
+            let verified_set: HashSet<usize> = verified_parity_lines.iter().copied().collect();
+
             let mut report = RecoveryReport {
                 has_per_line_rs: true,
-                usable_parity_lines: usable_parity.iter().map(|&(j, _, _)| j + 1).collect(),
+                usable_parity_lines: verified_parity_lines,
                 damaged_parity_lines: parity_map
                     .keys()
                     .copied()
                     .filter(|p_seq| !usable_parity_set.contains(p_seq))
                     .collect(),
+                mismatched_parity_lines,
                 ..RecoveryReport::default()
             };
             let present_set: HashSet<usize> = usable_data.iter().map(|&(r, _, _, _)| r).collect();
@@ -1112,7 +1148,9 @@ fn try_reconstruct_with_parity(
             }
             if !report.parity_recovered_lines.is_empty() {
                 for &(j, _, opt_st) in &usable_parity {
-                    if let Some(st) = opt_st {
+                    if verified_set.contains(&(j + 1))
+                        && let Some(st) = opt_st
+                    {
                         record_line_status(&mut report, &format!("P{:02}", j + 1), st);
                     }
                 }
@@ -1309,6 +1347,56 @@ fn build_multi_line_error(errors: Vec<(usize, String)>) -> Error {
     }
 }
 
+/// Attempt to infer the exact expected total data line count of a partially present PK6 v1
+/// backup by walking its header (line 01) and `BE16(|sec_j|)` blob length fields across any
+/// intact/repaired data lines. Returns `None` if any required structural byte is unavailable.
+fn infer_expected_lines_from_partial_data(data_map: &BTreeMap<usize, ParsedLine>) -> Option<usize> {
+    let get_byte = |offset: usize| -> Option<u8> {
+        let seq = offset / 16 + 1;
+        let col = offset % 16;
+        match data_map.get(&seq) {
+            Some(ParsedLine::Clean(b) | ParsedLine::Repaired(b, _)) if col < b.len() => {
+                Some(b[col])
+            }
+            _ => None,
+        }
+    };
+
+    for (i, &expected) in MAGIC_V1.iter().enumerate() {
+        if get_byte(i)? != expected {
+            return None;
+        }
+    }
+    let flags = get_byte(4)?;
+    if (flags & !FLAG_HAS_PRIMARY) != 0 || get_byte(6)? != 0 || get_byte(7)? != 0 {
+        return None;
+    }
+    let has_primary = (flags & FLAG_HAS_PRIMARY) != 0;
+    let subkey_count = get_byte(5)? as usize;
+    let blob_count = usize::from(has_primary) + subkey_count;
+    if blob_count == 0 {
+        return None;
+    }
+
+    let mut pos = HEADER_LEN.checked_add(32usize.checked_mul(1 + subkey_count)?)?;
+    for _ in 0..blob_count {
+        let hi = get_byte(pos)?;
+        let lo = get_byte(pos + 1)?;
+        let len = u16::from_be_bytes([hi, lo]) as usize;
+        if len == 0 {
+            return None;
+        }
+        pos = pos.checked_add(2 + len)?;
+    }
+
+    let expected_lines = pos.div_ceil(16);
+    let max_seen_data = data_map.keys().copied().max().unwrap_or(0);
+    if !(4..=MAX_RS_ROWS).contains(&expected_lines) || expected_lines < max_seen_data {
+        return None;
+    }
+    Some(expected_lines)
+}
+
 fn build_parity_recovery_error(
     data_map: &BTreeMap<usize, ParsedLine>,
     parity_map: &BTreeMap<usize, ParsedLine>,
@@ -1323,14 +1411,27 @@ fn build_parity_recovery_error(
     }
 
     let max_seen_data = data_map.keys().copied().max().unwrap_or(0);
-    let scan_end = max_seen_data.max(4);
+    let observed_short_final = max_seen_data >= 4
+        && matches!(
+            data_map.get(&max_seen_data),
+            Some(ParsedLine::Clean(b) | ParsedLine::Repaired(b, _)) if b.len() < 16
+        );
+    let inferred_total_lines = infer_expected_lines_from_partial_data(data_map);
+    let (scan_end, trailing_unknown) = if let Some(expected_n) = inferred_total_lines {
+        (expected_n, false)
+    } else if observed_short_final {
+        (max_seen_data, false)
+    } else {
+        (max_seen_data.max(4), true)
+    };
+
     let mut data_issues: Vec<(usize, String)> = Vec::new();
     for seq in 1..=scan_end {
         match data_map.get(&seq) {
             None => data_issues.push((seq, "missing".into())),
             Some(ParsedLine::Damaged(reason)) => data_issues.push((seq, reason.clone())),
             Some(ParsedLine::Clean(b) | ParsedLine::Repaired(b, _))
-                if b.len() < 16 && seq < max_seen_data =>
+                if b.len() < 16 && seq < scan_end =>
             {
                 data_issues.push((
                     seq,
@@ -1355,17 +1456,23 @@ fn build_parity_recovery_error(
             .iter()
             .map(|(seq, _)| format!("{seq:02}"))
             .collect();
+        let count_prefix = if trailing_unknown { "at least " } else { "" };
+        let list_suffix = if trailing_unknown {
+            format!("; trailing lines after {scan_end:02} may also be missing")
+        } else {
+            String::new()
+        };
         if usable_count > 0 {
             let _ = write!(
                 msg,
-                "cannot recover backup: {bad_count} data line(s) damaged/missing ({}), but only {usable_count} valid parity line(s) available ({})",
+                "cannot recover backup: {count_prefix}{bad_count} data line(s) damaged/missing ({}{list_suffix}), but only {usable_count} valid parity line(s) available ({})",
                 bad_labels.join(", "),
                 format_parity_index_list(&usable_parity)
             );
         } else {
             let _ = write!(
                 msg,
-                "cannot recover backup: {bad_count} data line(s) damaged/missing ({}), and 0 valid parity line(s) available",
+                "cannot recover backup: {count_prefix}{bad_count} data line(s) damaged/missing ({}{list_suffix}), and 0 valid parity line(s) available",
                 bad_labels.join(", ")
             );
         }
@@ -1375,20 +1482,40 @@ fn build_parity_recovery_error(
         for (p_seq, reason) in &damaged_parity {
             let _ = write!(msg, "\n  line P{p_seq:02}: {reason}");
         }
+        let trailing_note = if trailing_unknown {
+            format!(" (plus any missing trailing lines after {scan_end:02})")
+        } else {
+            String::new()
+        };
         if damaged_parity.is_empty() {
+            let gap_phrase = if trailing_unknown {
+                format!("at least {gap}")
+            } else {
+                format!("any {gap}")
+            };
             let _ = write!(
                 msg,
-                "\nhint: fix or recover any {gap} line(s) above so cross-line parity can reconstruct the remaining {usable_count}"
+                "\nhint: fix or recover {gap_phrase} line(s) above{trailing_note} so cross-line parity can reconstruct the remaining {usable_count}"
             );
         } else if usable_count > 0 {
+            let gap_phrase = if trailing_unknown {
+                format!("at least {gap}")
+            } else {
+                format!("any {gap}")
+            };
             let _ = write!(
                 msg,
-                "\nhint: fix or recover any {gap} line(s) above (including damaged parity lines) so cross-line parity can reconstruct the rest"
+                "\nhint: fix or recover {gap_phrase} line(s) above (including damaged parity lines){trailing_note} so cross-line parity can reconstruct the rest"
             );
         } else {
+            let gap_phrase = if trailing_unknown {
+                format!("at least {gap}")
+            } else {
+                format!("{gap}")
+            };
             let _ = write!(
                 msg,
-                "\nhint: fix {gap} data line(s) above (each damaged parity line you fix restores +1 line of recovery capacity)"
+                "\nhint: fix {gap_phrase} data line(s) above{trailing_note} (each damaged parity line you fix restores +1 line of recovery capacity)"
             );
         }
     } else {
@@ -1406,7 +1533,7 @@ fn build_parity_recovery_error(
         }
         let _ = write!(
             msg,
-            "\nhint: check for more than {spare} missing trailing line(s), swapped line numbers, or tampered data/parity lines"
+            "\nhint: check for more than {spare} missing trailing line(s), swapped line numbers, or tampered/mismatched data/parity lines"
         );
     }
 
@@ -1591,6 +1718,7 @@ mod tests {
             .find("# --- Format & Manual Recovery Specification ---")
             .unwrap();
         assert!(spec_pos > data_pos);
+        assert!(b16.contains("# Damaged? Use '?' for illegible hex digits (up to 3 octets/line)."));
         assert!(b16.contains("strip the last 3 octets of each numbered data line"));
         assert!(b16.contains("v6 FPR = SHA-256(0x9B || BE32(|pub|) || pub)"));
 
@@ -1709,7 +1837,10 @@ mod tests {
         };
         let b16 = backup.encode_base16(Some(&meta)).unwrap();
 
-        assert!(b16.contains("# Passphrase hint:"));
+        assert!(b16.contains("# Date: ____________ | Passphrase hint:"));
+        assert!(b16.contains(
+            "# Damaged? Use '?' for illegible hex (up to 3 octets/line) or omit lost lines."
+        ));
         assert!(!b16.contains("UNENCRYPTED"));
 
         let lines: Vec<&str> = b16.lines().collect();

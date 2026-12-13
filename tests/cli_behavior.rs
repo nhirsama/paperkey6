@@ -336,7 +336,7 @@ fn cli_unencrypted_warning_banner_in_base16() {
     assert!(enc_out.status.success());
     let enc_stdout = String::from_utf8_lossy(&enc_out.stdout);
     assert!(!enc_stdout.contains("UNENCRYPTED"));
-    assert!(enc_stdout.contains("# Passphrase hint: "));
+    assert!(enc_stdout.contains("# Date: ____________ | Passphrase hint: "));
 }
 
 #[test]
@@ -739,4 +739,50 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
         stderr_fail.contains("fix or recover any 1 line(s) above"),
         "stderr: {stderr_fail}"
     );
+
+    // 7. Swapped P01/P02 contents with intact data -> inspect must report 0 usable (2 mismatched),
+    //    never claiming `survives any 2 lost lines`, and deleting 1 data line must fail.
+    let b16_p2 =
+        String::from_utf8(run_paperkey6(&["extract", "--parity", "2"], Some(&tsk)).stdout).unwrap();
+    let p01_body = b16_p2
+        .lines()
+        .find(|l| l.starts_with("P01:"))
+        .unwrap()
+        .strip_prefix("P01:")
+        .unwrap();
+    let p02_body = b16_p2
+        .lines()
+        .find(|l| l.starts_with("P02:"))
+        .unwrap()
+        .strip_prefix("P02:")
+        .unwrap();
+    let swapped_p2: String = b16_p2
+        .lines()
+        .map(|l| {
+            if l.starts_with("P01:") {
+                format!("P01:{p02_body}\n")
+            } else if l.starts_with("P02:") {
+                format!("P02:{p01_body}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let insp_swapped = run_paperkey6(&["inspect"], Some(swapped_p2.as_bytes()));
+    assert!(insp_swapped.status.success());
+    let out_swapped = String::from_utf8_lossy(&insp_swapped.stdout);
+    assert!(
+        out_swapped.contains(
+            "Redundancy:  per-line RS(L+3, L); 0 usable cross-line parity lines (2 mismatched: P01, P02)"
+        ),
+        "stdout: {out_swapped}"
+    );
+
+    let swapped_and_lost: String = swapped_p2
+        .lines()
+        .filter(|l| !l.starts_with("02:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let insp_swapped_lost = run_paperkey6(&["inspect"], Some(swapped_and_lost.as_bytes()));
+    assert!(!insp_swapped_lost.status.success());
 }

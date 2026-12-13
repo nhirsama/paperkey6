@@ -831,3 +831,107 @@ fn base16_parity_failure_reports_exact_recovery_gap_and_damaged_parity() {
         "msg0: {msg0}"
     );
 }
+
+#[test]
+fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
+    // 16 (header) + 32 (primary fpr) + 2 (len) + 422 (secret) = 472 bytes -> 30 lines (line 30 = 8 B).
+    let backup = Backup {
+        primary_fpr: [0x22u8; 32],
+        primary_secret: Some(Zeroizing::new(
+            std::iter::once(0xFD).chain(vec![0x5Au8; 421]).collect(),
+        )),
+        subkeys: vec![],
+    };
+    let raw = backup.encode_raw().unwrap();
+    assert_eq!(raw.len(), 472);
+    let meta = Base16Meta {
+        has_unencrypted: false,
+        parity_lines: 4,
+    };
+    let b16 = backup.encode_base16(Some(&meta)).unwrap();
+
+    // Case 1: Delete 01, 02, 03, 04, 05, AND 30 (6 lines lost; header 01 is missing and max seen
+    // line 29 is full 16 bytes -> cannot prove whether trailing lines after 29 are missing).
+    let drop_1_to_5_and_30: String = b16
+        .lines()
+        .filter(|l| {
+            !l.starts_with("01:")
+                && !l.starts_with("02:")
+                && !l.starts_with("03:")
+                && !l.starts_with("04:")
+                && !l.starts_with("05:")
+                && !l.starts_with("30:")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err1 = decode_base16_to_raw(&drop_1_to_5_and_30).unwrap_err();
+    let msg1 = err1.to_string();
+    assert!(
+        msg1.contains("at least 5 data line(s) damaged/missing (01, 02, 03, 04, 05; trailing lines after 29 may also be missing)"),
+        "msg1: {msg1}"
+    );
+    assert!(
+        msg1.contains(
+            "fix or recover at least 1 line(s) above (plus any missing trailing lines after 29)"
+        ),
+        "msg1: {msg1}"
+    );
+
+    // Case 2: Delete 02, 03, 05, 06, 07, AND 30 (line 01 header + line 04 length field intact ->
+    // exact total 30 lines is inferred, explicitly reporting missing line 30 and exact gap = 2).
+    let drop_with_header_intact: String = b16
+        .lines()
+        .filter(|l| {
+            !l.starts_with("02:")
+                && !l.starts_with("03:")
+                && !l.starts_with("05:")
+                && !l.starts_with("06:")
+                && !l.starts_with("07:")
+                && !l.starts_with("30:")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err2 = decode_base16_to_raw(&drop_with_header_intact).unwrap_err();
+    let msg2 = err2.to_string();
+    assert!(
+        msg2.contains("6 data line(s) damaged/missing (02, 03, 05, 06, 07, 30)"),
+        "msg2: {msg2}"
+    );
+    assert!(msg2.contains("line 30: missing"), "msg2: {msg2}");
+    assert!(
+        msg2.contains("fix or recover any 2 line(s) above"),
+        "msg2: {msg2}"
+    );
+
+    // Case 3: Swap P01 and P02 payloads while keeping original labels -> both pass per-line RS
+    // but fail cross-line parity recomputation against recovered data!
+    let p01_body = b16
+        .lines()
+        .find(|l| l.starts_with("P01:"))
+        .unwrap()
+        .strip_prefix("P01:")
+        .unwrap();
+    let p02_body = b16
+        .lines()
+        .find(|l| l.starts_with("P02:"))
+        .unwrap()
+        .strip_prefix("P02:")
+        .unwrap();
+    let swapped_p1_p2: String = b16
+        .lines()
+        .map(|l| {
+            if l.starts_with("P01:") {
+                format!("P01:{p02_body}\n")
+            } else if l.starts_with("P02:") {
+                format!("P02:{p01_body}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let (decoded_raw, report) = decode_base16_to_raw_with_report(&swapped_p1_p2).unwrap();
+    assert_eq!(decoded_raw.as_slice(), raw.as_slice());
+    assert_eq!(report.usable_parity_lines, vec![3, 4]);
+    assert_eq!(report.mismatched_parity_lines, vec![1, 2]);
+    assert!(report.damaged_parity_lines.is_empty());
+}
