@@ -8,7 +8,6 @@ use paperkey6::armor::{
     ARMOR_PRIVATE_KEY, ARMOR_PUBLIC_KEY, base64_decode, base64_encode, decode_armor,
     decode_maybe_armored, encode_armor,
 };
-use paperkey6::crc24::crc24;
 use paperkey6::error::Error;
 use paperkey6::format::{Backup, SubkeyBackup};
 use paperkey6::openpgp::{
@@ -777,8 +776,6 @@ fn reject_malformed_ascii_armor() {
     assert!(decode_armor(no_blank.as_bytes()).is_err());
 
     // RFC 9580 Section 6.1: MUST NOT reject present, mismatched, or malformed CRC-24 footers.
-    let c = crc24(&payload);
-    let crc_b64 = base64_encode(&[(c >> 16) as u8, (c >> 8) as u8, c as u8]);
     let short_crc = format!(
         "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{b64}\n=AA==\n-----END PGP PUBLIC KEY BLOCK-----\n"
     );
@@ -791,7 +788,7 @@ fn reject_malformed_ascii_armor() {
 
     // Unexpected Base64 data after CRC-24 line is still a structural armor error.
     let after_crc = format!(
-        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{b64}\n={crc_b64}\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----\n"
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{b64}\n=ABCD\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----\n"
     );
     assert!(decode_armor(after_crc.as_bytes()).is_err());
 

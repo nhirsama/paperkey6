@@ -260,14 +260,11 @@ mod tests {
     fn test_armor_ignores_valid_mismatched_and_malformed_crc_per_rfc9580() {
         let payload = b"hello openpgp";
         let b64 = base64_encode(payload);
-        let c = crate::crc24::crc24(payload);
-        let crc_bytes = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
-        let crc_b64 = base64_encode(&crc_bytes);
 
-        let valid = format!(
-            "-----BEGIN PGP PUBLIC KEY BLOCK-----\nComment: test\n\n{b64}\n={crc_b64}\n-----END PGP PUBLIC KEY BLOCK-----\n"
+        let present = format!(
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\nComment: test\n\n{b64}\n=ABCD\n-----END PGP PUBLIC KEY BLOCK-----\n"
         );
-        assert_eq!(decode_armor(valid.as_bytes()).unwrap(), payload);
+        assert_eq!(decode_armor(present.as_bytes()).unwrap(), payload);
 
         // RFC 9580 Section 6.1: MUST NOT reject mismatched or malformed CRC-24 footer.
         let mismatched = format!(

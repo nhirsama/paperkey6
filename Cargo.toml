@@ -11,7 +11,7 @@ categories = ["command-line-utilities", "cryptography"]
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 sha2 = "0.10"
-zeroize = { version = "1", features = ["derive"] }
+zeroize = "1"
 
 [profile.release]
 lto = true
