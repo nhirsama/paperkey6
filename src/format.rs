@@ -40,8 +40,8 @@ pub struct Base16Meta {
     pub parity_lines: usize,
 }
 
-/// Summary of automatic Reed-Solomon error corrections and erasure recoveries performed while
-/// decoding a Base16 backup.
+/// Summary of automatic Reed-Solomon error corrections, erasure recoveries, and redundancy
+/// metadata observed while decoding a Base16 backup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     /// Line labels (e.g. `"04"`, `"P01"`, or physical line number in Mode 2) where 1 byte was
@@ -54,6 +54,12 @@ pub struct RecoveryReport {
     /// True if Stage-2 fallback downgraded single-line RS repairs to full-line erasures after a
     /// global SHA-256 mismatch (preventing any 3+ byte single-line miscorrection).
     pub used_fallback: bool,
+    /// True when the decoded base16 input carried per-line `RS(L+3, L)` protection (Modes 1 & 2).
+    pub has_per_line_rs: bool,
+    /// Sorted 1-based indices of usable cross-line Cauchy RS parity lines (`P01..PK`) present.
+    pub usable_parity_lines: Vec<usize>,
+    /// Sorted 1-based indices of damaged/unusable cross-line parity lines present in the input.
+    pub damaged_parity_lines: Vec<usize>,
 }
 
 impl RecoveryReport {
@@ -297,17 +303,96 @@ impl Backup {
                 1
             );
         }
-        if meta.is_some_and(|m| m.has_unencrypted) {
+        let has_unencrypted = meta.is_some_and(|m| m.has_unencrypted)
+            || self
+                .primary_secret
+                .as_deref()
+                .is_some_and(|s| s.first() == Some(&0))
+            || self.subkeys.iter().any(|sk| sk.secret.first() == Some(&0));
+        let has_encrypted = self
+            .primary_secret
+            .as_deref()
+            .is_some_and(|s| s.first() != Some(&0))
+            || self.subkeys.iter().any(|sk| sk.secret.first() != Some(&0));
+
+        if has_unencrypted {
             let _ = writeln!(
                 out,
                 "# WARNING: CONTAINS UNENCRYPTED SECRET KEY MATERIAL -- PROTECT PHYSICALLY!"
+            );
+        }
+        if has_encrypted {
+            let _ = writeln!(
+                out,
+                "# Passphrase hint: ________________________________________"
             );
         }
         let _ = writeln!(
             out,
             "# Restore: paperkey6 restore --pubring <PUB.asc> --secrets <FILE> -o sec.asc"
         );
-        let _ = writeln!(out, "#");
+        let _ = writeln!(out);
+
+        let mut line_no = 1usize;
+
+        let _ = writeln!(out, "# Header (16 octets)");
+        write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), header_slice);
+        line_no += 1;
+
+        let _ = writeln!(out);
+        let _ = writeln!(out, "# Primary Fingerprint (32 octets)");
+        for chunk in primary_fpr_slice.chunks(16) {
+            write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), chunk);
+            line_no += 1;
+        }
+
+        for idx in 0..subkey_count {
+            let start = subkeys_fpr_start + idx * 32;
+            let _ = writeln!(out);
+            let _ = writeln!(out, "# Subkey {} Fingerprint (32 octets)", idx + 1);
+            for chunk in raw[start..start + 32].chunks(16) {
+                write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), chunk);
+                line_no += 1;
+            }
+        }
+
+        let _ = writeln!(out);
+        let _ = writeln!(out, "# Secret Key Data ({} octets)", secrets_slice.len());
+        for (idx, chunk) in secrets_slice.chunks(16).enumerate() {
+            if idx > 0 && idx % 4 == 0 {
+                let _ = writeln!(out);
+            }
+            write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), chunk);
+            line_no += 1;
+        }
+
+        if parity_lines > 0 {
+            let mut data_rows: Vec<[u8; 16]> = Vec::with_capacity(total_data_lines);
+            for chunk in raw.chunks(16) {
+                let mut row = [0u8; 16];
+                row[..chunk.len()].copy_from_slice(chunk);
+                data_rows.push(row);
+            }
+            debug_assert_eq!(data_rows.len(), total_data_lines);
+
+            let lost_word = if parity_lines == 1 { "line" } else { "lines" };
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "# Cross-line RS Parity (recovers any {parity_lines} lost {lost_word})"
+            );
+            for j in 0..parity_lines {
+                if j > 0 && j % 4 == 0 {
+                    let _ = writeln!(out);
+                }
+                let p_row = rs_encode_parity_row(&data_rows, j);
+                let label = format!("P{:0p_width$}", j + 1);
+                write_base16_line(&mut out, &label, &p_row);
+            }
+        }
+
+        let _ = writeln!(out);
+        let _ = writeln!(out, "# --- Format & Manual Recovery Specification ---");
         let _ = writeln!(
             out,
             "# File format (big-endian; \"||\" = octet concatenation):"
@@ -341,13 +426,20 @@ impl Backup {
         let _ = writeln!(out, "#");
         let _ = writeln!(
             out,
-            "# Recovery without paperkey6: match each fingerprint in (f) to Tag 6/14 in the"
+            "# Recovery without paperkey6: strip the last 3 octets of each numbered data line"
         );
         let _ = writeln!(
             out,
-            "# public key, append its sec to the packet body, change Tag 6->5 (14->7), and"
+            "# (ignoring P01..PK) to get raw bytes (a..g). Match each fingerprint in (f) via"
         );
-        let _ = writeln!(out, "# update the RFC 9580 packet length.");
+        let _ = writeln!(
+            out,
+            "# v6 FPR = SHA-256(0x9B || BE32(|pub|) || pub) to Tag 6/14 in the public key,"
+        );
+        let _ = writeln!(
+            out,
+            "# append its sec to pub, change Tag 6->5 (14->7), and update the packet length."
+        );
         let _ = writeln!(out, "#");
         let _ = writeln!(
             out,
@@ -358,55 +450,20 @@ impl Backup {
             out,
             "#   g(x) = (x-1)(x-2)(x-4) = x^3 + 0x07*x^2 + 0x0E*x + 0x08."
         );
-        let _ = writeln!(out);
-
-        let mut line_no = 1usize;
-
-        let _ = writeln!(out, "# Header (16 octets)");
-        write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), header_slice);
-        line_no += 1;
-
-        let _ = writeln!(out);
-        let _ = writeln!(out, "# Primary Fingerprint (32 octets)");
-        for chunk in primary_fpr_slice.chunks(16) {
-            write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), chunk);
-            line_no += 1;
-        }
-
-        for idx in 0..subkey_count {
-            let start = subkeys_fpr_start + idx * 32;
-            let _ = writeln!(out);
-            let _ = writeln!(out, "# Subkey {} Fingerprint (32 octets)", idx + 1);
-            for chunk in raw[start..start + 32].chunks(16) {
-                write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), chunk);
-                line_no += 1;
-            }
-        }
-
-        let _ = writeln!(out);
-        let _ = writeln!(out, "# Secret Key Data ({} octets)", secrets_slice.len());
-        for chunk in secrets_slice.chunks(16) {
-            write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), chunk);
-            line_no += 1;
-        }
-
         if parity_lines > 0 {
-            let mut data_rows: Vec<[u8; 16]> = Vec::with_capacity(total_data_lines);
-            for chunk in raw.chunks(16) {
-                let mut row = [0u8; 16];
-                row[..chunk.len()].copy_from_slice(chunk);
-                data_rows.push(row);
-            }
-            debug_assert_eq!(data_rows.len(), total_data_lines);
-
-            let _ = writeln!(out);
+            let p_range = if parity_lines == 1 {
+                format!("P{:0p_width$}", 1)
+            } else {
+                format!("P{:0p_width$}..P{parity_lines:0p_width$}", 1)
+            };
+            let _ = writeln!(out, "#");
             let _ = writeln!(
                 out,
-                "# Cross-line Cauchy RS Parity (GF(2^8), 0x11D; recovers any {parity_lines} lost lines):"
+                "# Cross-line Cauchy RS parity ({p_range}, GF(2^8), 0x11D):"
             );
             let _ = writeln!(
                 out,
-                "# D_r (r = 0..{}): 16-octet data rows (last row 0x00-padded); c = 0..15:",
+                "#   D_r (r = 0..{}): 16-octet data rows (last row 0x00-padded); c = 0..15:",
                 total_data_lines - 1
             );
             let _ = writeln!(
@@ -415,11 +472,6 @@ impl Backup {
                 total_data_lines - 1,
                 parity_lines - 1
             );
-            for j in 0..parity_lines {
-                let p_row = rs_encode_parity_row(&data_rows, j);
-                let label = format!("P{:0p_width$}", j + 1);
-                write_base16_line(&mut out, &label, &p_row);
-            }
         }
 
         Ok(out)
@@ -533,6 +585,7 @@ pub fn decode_base16_to_raw_with_report(
 
     // Modes 2 & 3: Unnumbered lines (no ':' anywhere).
     let mut hex_lines: Vec<(usize, String)> = Vec::with_capacity(active_lines.len());
+    let mut char_errors: Vec<(usize, String)> = Vec::new();
     let mut any_question_mark = false;
     for &(phys_line, line) in &active_lines {
         let hex_only: String = line.chars().filter(|c| !is_transparent(*c)).collect();
@@ -540,15 +593,16 @@ pub fn decode_base16_to_raw_with_report(
             .chars()
             .find(|c| !c.is_ascii_hexdigit() && *c != '?')
         {
-            return Err(Error::Base16LineError {
-                line_number: phys_line,
-                reason: format!("invalid hex character '{bad}'"),
-            });
+            char_errors.push((phys_line, format_invalid_hex_char(bad)));
+            continue;
         }
         if hex_only.contains('?') {
             any_question_mark = true;
         }
         hex_lines.push((phys_line, hex_only));
+    }
+    if !char_errors.is_empty() {
+        return Err(build_multi_line_error(char_errors));
     }
 
     // Probe Mode 2 (unnumbered lines with per-line 3-byte RS(L+3, L)).
@@ -570,9 +624,12 @@ pub fn decode_base16_to_raw_with_report(
     // the 64-bit PK6 SHA-256 header checksum!
     let mode2_err: Option<Error> = if clean_rs_count > 0 || any_question_mark {
         let mut mode2_raw = Zeroizing::new(Vec::new());
-        let mut report = RecoveryReport::default();
-        let mut first_repaired_phys: Option<usize> = None;
-        let mut err_out: Option<Error> = None;
+        let mut report = RecoveryReport {
+            has_per_line_rs: true,
+            ..RecoveryReport::default()
+        };
+        let mut repaired_phys: Vec<usize> = Vec::new();
+        let mut mode2_errors: Vec<(usize, String)> = Vec::new();
 
         for (phys_line, res) in parsed_mode2 {
             match res {
@@ -581,47 +638,42 @@ pub fn decode_base16_to_raw_with_report(
                         RsLineStatus::Clean => {}
                         RsLineStatus::ByteCorrected { .. } => {
                             report.byte_corrected_lines.push(phys_line.to_string());
-                            if first_repaired_phys.is_none() {
-                                first_repaired_phys = Some(phys_line);
-                            }
+                            repaired_phys.push(phys_line);
                         }
                         RsLineStatus::ErasuresRecovered { count } => {
                             report
                                 .erasure_recovered_lines
                                 .push((phys_line.to_string(), count));
-                            if first_repaired_phys.is_none() {
-                                first_repaired_phys = Some(phys_line);
-                            }
+                            repaired_phys.push(phys_line);
                         }
                     }
-                    mode2_raw.extend_from_slice(&line_data);
+                    if mode2_errors.is_empty() {
+                        mode2_raw.extend_from_slice(&line_data);
+                    }
                 }
                 Err(reason) => {
-                    err_out = Some(Error::Base16LineError {
-                        line_number: phys_line,
-                        reason,
-                    });
-                    break;
+                    mode2_errors.push((phys_line, reason));
                 }
             }
         }
 
-        if err_out.is_none() {
+        if mode2_errors.is_empty() {
             // Guard against single-line RS miscorrection on a 3+ byte corrupted line.
-            if let Some(repaired_line) = first_repaired_phys
+            if let Some(&first_repaired) = repaired_phys.first()
                 && mode2_raw.len() >= 51
                 && mode2_raw[0..4] == MAGIC_V1
                 && Backup::decode_raw(&mode2_raw).is_err()
             {
-                err_out = Some(Error::Base16LineError {
-                    line_number: repaired_line,
-                    reason: "Reed-Solomon line auto-correction failed global SHA-256 verification (line likely has 3+ corrupted bytes)".into(),
-                });
+                Some(Error::Base16LineError {
+                    line_number: first_repaired,
+                    reason: format_miscorrection_error(&repaired_phys),
+                })
             } else {
                 return Ok((mode2_raw, report));
             }
+        } else {
+            Some(build_multi_line_error(mode2_errors))
         }
-        err_out
     } else {
         None
     };
@@ -732,71 +784,122 @@ fn decode_numbered_base16(
 
     // Case A: No cross-line parity lines -> enforce strict sequential 1..=N ordering and
     // per-line RS(L+3, L) decoding (auto-corrects 1 byte error or 1..=3 '?' erasures per line).
+    // Scan ALL lines before failing so the user receives a complete diagnostic in one pass.
     if !has_parity {
+        let present_seqs: HashSet<usize> = raw_records
+            .iter()
+            .filter_map(|(kind, _, _)| match kind {
+                RecordKind::Data(seq) => Some(*seq),
+                RecordKind::Parity(_) => None,
+            })
+            .collect();
         let mut expected_seq = 1usize;
+        let mut seen_seqs: HashSet<usize> = HashSet::new();
         let mut raw = Zeroizing::new(Vec::new());
-        let mut report = RecoveryReport::default();
-        let mut first_repaired_seq: Option<usize> = None;
+        let mut report = RecoveryReport {
+            has_per_line_rs: true,
+            ..RecoveryReport::default()
+        };
+        let mut repaired_seqs: Vec<usize> = Vec::new();
+        let mut errors: Vec<(usize, String)> = Vec::new();
 
         for (kind, _, rest) in raw_records {
             let RecordKind::Data(seq) = kind else {
                 unreachable!()
             };
-            if seq != expected_seq {
-                return Err(Error::Base16LineError {
-                    line_number: expected_seq,
-                    reason: format!(
-                        "expected line number {expected_seq}, found {seq} (missing, duplicate, or out-of-order line)"
-                    ),
-                });
+
+            if seq == expected_seq {
+                seen_seqs.insert(seq);
+                expected_seq += 1;
+                while seen_seqs.contains(&expected_seq) {
+                    expected_seq += 1;
+                }
+            } else if seq > expected_seq {
+                // Report any genuinely missing lines before `seq`, or an out-of-order jump if
+                // `expected_seq` appears later in the input.
+                while expected_seq < seq && !present_seqs.contains(&expected_seq) {
+                    errors.push((
+                        expected_seq,
+                        format!(
+                            "missing line {expected_seq} (found {seq}; no cross-line parity lines P01..PK to recover)"
+                        ),
+                    ));
+                    expected_seq += 1;
+                    while seen_seqs.contains(&expected_seq) {
+                        expected_seq += 1;
+                    }
+                }
+                if seq == expected_seq {
+                    seen_seqs.insert(seq);
+                    expected_seq += 1;
+                    while seen_seqs.contains(&expected_seq) {
+                        expected_seq += 1;
+                    }
+                } else {
+                    errors.push((
+                        expected_seq,
+                        format!(
+                            "expected line number {expected_seq}, found {seq} (out-of-order line)"
+                        ),
+                    ));
+                    seen_seqs.insert(seq);
+                }
+            } else if seen_seqs.contains(&seq) {
+                errors.push((
+                    expected_seq,
+                    format!("expected line number {expected_seq}, found duplicate line {seq}"),
+                ));
+            } else {
+                seen_seqs.insert(seq);
             }
-            expected_seq += 1;
 
             let hex_only: String = rest.chars().filter(|c| !is_transparent(*c)).collect();
             if let Some(bad) = hex_only
                 .chars()
                 .find(|c| !c.is_ascii_hexdigit() && *c != '?')
             {
-                return Err(Error::Base16LineError {
-                    line_number: seq,
-                    reason: format!("invalid hex character '{bad}'"),
-                });
+                errors.push((seq, format_invalid_hex_char(bad)));
+                continue;
             }
 
-            let (line_data, status) =
-                decode_hex_line_with_rs3(&hex_only).map_err(|reason| Error::Base16LineError {
-                    line_number: seq,
-                    reason,
-                })?;
-            match status {
-                RsLineStatus::Clean => {}
-                RsLineStatus::ByteCorrected { .. } => {
-                    report.byte_corrected_lines.push(format!("{seq:02}"));
-                    if first_repaired_seq.is_none() {
-                        first_repaired_seq = Some(seq);
+            match decode_hex_line_with_rs3(&hex_only) {
+                Ok((line_data, status)) => {
+                    match status {
+                        RsLineStatus::Clean => {}
+                        RsLineStatus::ByteCorrected { .. } => {
+                            report.byte_corrected_lines.push(format!("{seq:02}"));
+                            repaired_seqs.push(seq);
+                        }
+                        RsLineStatus::ErasuresRecovered { count } => {
+                            report
+                                .erasure_recovered_lines
+                                .push((format!("{seq:02}"), count));
+                            repaired_seqs.push(seq);
+                        }
+                    }
+                    if errors.is_empty() {
+                        raw.extend_from_slice(&line_data);
                     }
                 }
-                RsLineStatus::ErasuresRecovered { count } => {
-                    report
-                        .erasure_recovered_lines
-                        .push((format!("{seq:02}"), count));
-                    if first_repaired_seq.is_none() {
-                        first_repaired_seq = Some(seq);
-                    }
+                Err(reason) => {
+                    errors.push((seq, reason));
                 }
             }
-            raw.extend_from_slice(&line_data);
+        }
+
+        if !errors.is_empty() {
+            return Err(build_multi_line_error(errors));
         }
 
         // Guard against single-line RS miscorrection on a 3+ byte corrupted line.
-        if let Some(repaired_seq) = first_repaired_seq
+        if let Some(&first_repaired) = repaired_seqs.first()
             && raw.len() >= 51
             && raw[0..4] == MAGIC_V1
             && Backup::decode_raw(&raw).is_err()
         {
             return Err(Error::Base16LineError {
-                line_number: repaired_seq,
-                reason: "Reed-Solomon line auto-correction failed global SHA-256 verification (line likely has 3+ corrupted bytes)".into(),
+                line_number: first_repaired,
+                reason: format_miscorrection_error(&repaired_seqs),
             });
         }
 
@@ -816,7 +919,7 @@ fn decode_numbered_base16(
             .chars()
             .find(|c| !c.is_ascii_hexdigit() && *c != '?')
         {
-            ParsedLine::Damaged(format!("invalid hex character '{bad}'"))
+            ParsedLine::Damaged(format_invalid_hex_char(bad))
         } else {
             match decode_hex_line_with_rs3(&hex_only) {
                 Ok((bytes, RsLineStatus::Clean)) => ParsedLine::Clean(bytes),
@@ -876,22 +979,8 @@ fn decode_numbered_base16(
         return Ok((raw, report));
     }
 
-    // Recovery failed: report the most specific line error available.
-    for (&seq, line) in &data_map {
-        if let ParsedLine::Damaged(reason) = line {
-            return Err(Error::Base16LineError {
-                line_number: seq,
-                reason: format!("{reason} (and insufficient valid RS parity lines to recover)"),
-            });
-        }
-    }
-    let first_missing = (1usize..)
-        .find(|seq| !data_map.contains_key(seq))
-        .unwrap_or(1);
-    Err(Error::Base16LineError {
-        line_number: first_missing,
-        reason: "missing data line and insufficient valid RS parity lines to recover".into(),
-    })
+    // Recovery failed: report full multi-line diagnostic and exact parity recovery gap.
+    Err(build_parity_recovery_error(&data_map, &parity_map))
 }
 
 fn try_reconstruct_with_parity(
@@ -998,7 +1087,18 @@ fn try_reconstruct_with_parity(
         };
 
         if Backup::decode_raw(&padded_raw[..exact_len]).is_ok() {
-            let mut report = RecoveryReport::default();
+            let usable_parity_set: HashSet<usize> =
+                usable_parity.iter().map(|&(j, _, _)| j + 1).collect();
+            let mut report = RecoveryReport {
+                has_per_line_rs: true,
+                usable_parity_lines: usable_parity.iter().map(|&(j, _, _)| j + 1).collect(),
+                damaged_parity_lines: parity_map
+                    .keys()
+                    .copied()
+                    .filter(|p_seq| !usable_parity_set.contains(p_seq))
+                    .collect(),
+                ..RecoveryReport::default()
+            };
             let present_set: HashSet<usize> = usable_data.iter().map(|&(r, _, _, _)| r).collect();
             for r in 0..n {
                 if !present_set.contains(&r) {
@@ -1083,11 +1183,20 @@ fn decode_hex_line_with_rs3(
     hex_only: &str,
 ) -> std::result::Result<(Vec<u8>, RsLineStatus), String> {
     if hex_only.len() % 2 != 0 {
-        return Err(format!("odd number of hex digits ({})", hex_only.len()));
+        let len = hex_only.len();
+        return if matches!(len, 37 | 39) {
+            Err(format!(
+                "odd number of hex digits ({len}; a full 16-byte line has 38 hex digits including the 6-char RS suffix)"
+            ))
+        } else {
+            Err(format!(
+                "odd number of hex digits ({len}; each byte is 2 hex digits plus 6 hex digits for the RS suffix)"
+            ))
+        };
     }
     if hex_only.len() < 8 {
         return Err(
-            "line too short (must contain at least 1 data byte and 6-char RS parity)".into(),
+            "line too short (must contain at least 1 data byte and 6-char RS parity; a full 16-byte line has 38 hex digits)".into(),
         );
     }
     let byte_len = hex_only.len() / 2;
@@ -1109,24 +1218,20 @@ fn decode_hex_line_with_rs3(
                 cw.push(0);
             }
             (b'?', lo) => {
-                let lo_val = hex_nibble(lo)
-                    .ok_or_else(|| format!("invalid hex character '{}'", lo as char))?;
+                let lo_val = hex_nibble(lo).ok_or_else(|| format_invalid_hex_char(lo as char))?;
                 erasures.push(idx);
                 nibble_constraints.push((idx, 0x0F, lo_val));
                 cw.push(0);
             }
             (hi, b'?') => {
-                let hi_val = hex_nibble(hi)
-                    .ok_or_else(|| format!("invalid hex character '{}'", hi as char))?;
+                let hi_val = hex_nibble(hi).ok_or_else(|| format_invalid_hex_char(hi as char))?;
                 erasures.push(idx);
                 nibble_constraints.push((idx, 0xF0, hi_val << 4));
                 cw.push(0);
             }
             (hi, lo) => {
-                let hi_val = hex_nibble(hi)
-                    .ok_or_else(|| format!("invalid hex character '{}'", hi as char))?;
-                let lo_val = hex_nibble(lo)
-                    .ok_or_else(|| format!("invalid hex character '{}'", lo as char))?;
+                let hi_val = hex_nibble(hi).ok_or_else(|| format_invalid_hex_char(hi as char))?;
+                let lo_val = hex_nibble(lo).ok_or_else(|| format_invalid_hex_char(lo as char))?;
                 cw.push((hi_val << 4) | lo_val);
             }
         }
@@ -1138,20 +1243,198 @@ fn decode_hex_line_with_rs3(
             "Reed-Solomon line has {c} erased bytes (per-line RS(L+3, L) can recover at most 3)"
         ),
         RsLineError::Uncorrectable => {
-            "Reed-Solomon checksum error (2+ corrupted bytes; uncorrectable per-line)".into()
+            "Reed-Solomon checksum error (2+ corrupted bytes; hint: replace uncertain hex digits with '?' to recover up to 3 bytes/line)".into()
         }
     })?;
 
     for (pos, mask, expected) in nibble_constraints {
         if (cw[pos] & mask) != expected {
             return Err(
-                "Reed-Solomon erasure recovery did not match known hex digit on this line".into(),
+                "Reed-Solomon erasure recovery did not match known hex digit on this line (check other digits on this line, or mark uncertain digits with '?')".into(),
             );
         }
     }
 
     let data_len = byte_len - 3;
     Ok((cw[..data_len].to_vec(), status))
+}
+
+fn format_invalid_hex_char(bad: char) -> String {
+    let hint = match bad {
+        'O' | 'o' => Some("did you mean '0'?"),
+        'I' | 'i' | 'l' | 'L' => Some("did you mean '1'?"),
+        'S' | 's' => Some("did you mean '5'?"),
+        'G' | 'g' => Some("did you mean '6'?"),
+        'Z' | 'z' => Some("did you mean '2'?"),
+        '\u{FF1A}' => Some("full-width colon; replace with ASCII ':'"),
+        '\u{FF1F}' => Some("full-width question mark; replace with ASCII '?'"),
+        _ => None,
+    };
+    match hint {
+        Some(h) => format!("invalid hex character '{bad}' ({h})"),
+        None => format!("invalid hex character '{bad}'"),
+    }
+}
+
+fn format_miscorrection_error(repaired_lines: &[usize]) -> String {
+    if repaired_lines.len() <= 1 {
+        "Reed-Solomon line auto-correction failed global SHA-256 verification (line likely has 3+ corrupted bytes; check it against the paper or mark uncertain digits with '?')".into()
+    } else {
+        let list: Vec<String> = repaired_lines.iter().map(|n| n.to_string()).collect();
+        format!(
+            "Reed-Solomon line auto-correction failed global SHA-256 verification (one of auto-corrected lines {} likely has 3+ corrupted bytes; check them against the paper)",
+            list.join(", ")
+        )
+    }
+}
+
+fn build_multi_line_error(errors: Vec<(usize, String)>) -> Error {
+    let mut iter = errors.into_iter();
+    let (first_line, first_reason) = iter.next().expect("non-empty error list");
+    let rest: Vec<(usize, String)> = iter.collect();
+    if rest.is_empty() {
+        return Error::Base16LineError {
+            line_number: first_line,
+            reason: first_reason,
+        };
+    }
+    let mut reason = first_reason;
+    let _ = write!(reason, "\n{} additional line error(s) found:", rest.len());
+    for (ln, msg) in rest {
+        let _ = write!(reason, "\n  line {ln}: {msg}");
+    }
+    Error::Base16LineError {
+        line_number: first_line,
+        reason,
+    }
+}
+
+fn build_parity_recovery_error(
+    data_map: &BTreeMap<usize, ParsedLine>,
+    parity_map: &BTreeMap<usize, ParsedLine>,
+) -> Error {
+    let mut usable_parity: Vec<usize> = Vec::new();
+    let mut damaged_parity: Vec<(usize, String)> = Vec::new();
+    for (&p_seq, line) in parity_map {
+        match line {
+            ParsedLine::Clean(_) | ParsedLine::Repaired(_, _) => usable_parity.push(p_seq),
+            ParsedLine::Damaged(reason) => damaged_parity.push((p_seq, reason.clone())),
+        }
+    }
+
+    let max_seen_data = data_map.keys().copied().max().unwrap_or(0);
+    let scan_end = max_seen_data.max(4);
+    let mut data_issues: Vec<(usize, String)> = Vec::new();
+    for seq in 1..=scan_end {
+        match data_map.get(&seq) {
+            None => data_issues.push((seq, "missing".into())),
+            Some(ParsedLine::Damaged(reason)) => data_issues.push((seq, reason.clone())),
+            Some(ParsedLine::Clean(b) | ParsedLine::Repaired(b, _))
+                if b.len() < 16 && seq < max_seen_data =>
+            {
+                data_issues.push((
+                    seq,
+                    format!(
+                        "short non-final data line ({} bytes; expected 16 bytes in parity mode)",
+                        b.len()
+                    ),
+                ));
+            }
+            Some(ParsedLine::Clean(_) | ParsedLine::Repaired(_, _)) => {}
+        }
+    }
+
+    let first_line_number = data_issues.first().map_or(1, |(seq, _)| *seq);
+    let usable_count = usable_parity.len();
+    let bad_count = data_issues.len();
+
+    let mut msg = String::new();
+    if bad_count > usable_count {
+        let gap = bad_count - usable_count;
+        let bad_labels: Vec<String> = data_issues
+            .iter()
+            .map(|(seq, _)| format!("{seq:02}"))
+            .collect();
+        if usable_count > 0 {
+            let _ = write!(
+                msg,
+                "cannot recover backup: {bad_count} data line(s) damaged/missing ({}), but only {usable_count} valid parity line(s) available ({})",
+                bad_labels.join(", "),
+                format_parity_index_list(&usable_parity)
+            );
+        } else {
+            let _ = write!(
+                msg,
+                "cannot recover backup: {bad_count} data line(s) damaged/missing ({}), and 0 valid parity line(s) available",
+                bad_labels.join(", ")
+            );
+        }
+        for (seq, reason) in &data_issues {
+            let _ = write!(msg, "\n  line {seq:02}: {reason}");
+        }
+        for (p_seq, reason) in &damaged_parity {
+            let _ = write!(msg, "\n  line P{p_seq:02}: {reason}");
+        }
+        if damaged_parity.is_empty() {
+            let _ = write!(
+                msg,
+                "\nhint: fix or recover any {gap} line(s) above so cross-line parity can reconstruct the remaining {usable_count}"
+            );
+        } else if usable_count > 0 {
+            let _ = write!(
+                msg,
+                "\nhint: fix or recover any {gap} line(s) above (including damaged parity lines) so cross-line parity can reconstruct the rest"
+            );
+        } else {
+            let _ = write!(
+                msg,
+                "\nhint: fix {gap} data line(s) above (each damaged parity line you fix restores +1 line of recovery capacity)"
+            );
+        }
+    } else {
+        let spare = usable_count - bad_count;
+        let _ = write!(
+            msg,
+            "cannot recover backup with {usable_count} valid parity line(s) ({}): global SHA-256 verification failed across candidate reconstructions",
+            format_parity_index_list(&usable_parity)
+        );
+        for (seq, reason) in &data_issues {
+            let _ = write!(msg, "\n  line {seq:02}: {reason}");
+        }
+        for (p_seq, reason) in &damaged_parity {
+            let _ = write!(msg, "\n  line P{p_seq:02}: {reason}");
+        }
+        let _ = write!(
+            msg,
+            "\nhint: check for more than {spare} missing trailing line(s), swapped line numbers, or tampered data/parity lines"
+        );
+    }
+
+    Error::Base16LineError {
+        line_number: first_line_number,
+        reason: msg,
+    }
+}
+
+/// Format a sorted slice of 1-based parity line indices concisely (`P01..P04` if contiguous,
+/// otherwise `P01, P03, P04`).
+pub fn format_parity_index_list(indices: &[usize]) -> String {
+    if indices.is_empty() {
+        return String::new();
+    }
+    if indices.len() == 1 {
+        return format!("P{:02}", indices[0]);
+    }
+    let is_contiguous = indices.windows(2).all(|w| w[1] == w[0] + 1);
+    if is_contiguous && indices.len() >= 3 {
+        format!("P{:02}..P{:02}", indices[0], indices[indices.len() - 1])
+    } else {
+        indices
+            .iter()
+            .map(|n| format!("P{n:02}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 fn decode_hex_pairs(hex_only: &str) -> Vec<u8> {
@@ -1302,6 +1585,14 @@ mod tests {
         // Check that primary fingerprint appears cleanly on lines 02 and 03.
         assert!(b16.contains("02: 4A4A 4A4A 4A4A 4A4A 4A4A 4A4A 4A4A 4A4A"));
         assert!(b16.contains("03: 4A4A 4A4A 4A4A 4A4A 4A4A 4A4A 4A4A 4A4A"));
+        // Check self-contained manual recovery appendix appears after all data lines.
+        let data_pos = b16.find("# Secret Key Data").unwrap();
+        let spec_pos = b16
+            .find("# --- Format & Manual Recovery Specification ---")
+            .unwrap();
+        assert!(spec_pos > data_pos);
+        assert!(b16.contains("strip the last 3 octets of each numbered data line"));
+        assert!(b16.contains("v6 FPR = SHA-256(0x9B || BE32(|pub|) || pub)"));
 
         let (raw_from_b16, report) = decode_base16_to_raw_with_report(&b16).unwrap();
         assert!(report.is_clean());
@@ -1399,6 +1690,41 @@ mod tests {
         let (recovered_raw, report) = decode_base16_to_raw_with_report(&damaged).unwrap();
         assert_eq!(&*recovered_raw, &*raw);
         assert_eq!(report.parity_recovered_lines, vec![1, 4, last_data_seq]);
+    }
+
+    #[test]
+    fn test_base16_chunks_secret_and_parity_lines_every_four_rows() {
+        // 80 bytes secret tail -> 2 + 80 = 82 bytes -> 6 data lines in Secret Key Data
+        // (lines 04..07, blank line, lines 08..09) + 5 parity lines (P01..P04, blank line, P05).
+        let backup = Backup {
+            primary_fpr: [0x11u8; 32],
+            primary_secret: Some(Zeroizing::new(
+                std::iter::once(0xFD).chain(vec![0xAB; 79]).collect(),
+            )),
+            subkeys: vec![],
+        };
+        let meta = Base16Meta {
+            has_unencrypted: false,
+            parity_lines: 5,
+        };
+        let b16 = backup.encode_base16(Some(&meta)).unwrap();
+
+        assert!(b16.contains("# Passphrase hint:"));
+        assert!(!b16.contains("UNENCRYPTED"));
+
+        let lines: Vec<&str> = b16.lines().collect();
+        let l07_idx = lines.iter().position(|l| l.starts_with("07:")).unwrap();
+        assert_eq!(lines[l07_idx + 1], "");
+        assert!(lines[l07_idx + 2].starts_with("08:"));
+
+        let p04_idx = lines.iter().position(|l| l.starts_with("P04:")).unwrap();
+        assert_eq!(lines[p04_idx + 1], "");
+        assert!(lines[p04_idx + 2].starts_with("P05:"));
+
+        // Ensure chunked output round-trips cleanly.
+        let (decoded_raw, report) = decode_base16_to_raw_with_report(&b16).unwrap();
+        assert!(report.is_clean());
+        assert_eq!(&*decoded_raw, &*backup.encode_raw().unwrap());
     }
 
     #[test]

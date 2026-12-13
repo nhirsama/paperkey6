@@ -347,7 +347,10 @@ fn base16_auto_heals_single_byte_and_pinpoints_two_byte_rs_errors() {
 
     // 2-byte tamper in the RS parity suffix itself on the final line pinpoints the final line.
     let mut lines: Vec<String> = valid.lines().map(ToString::to_string).collect();
-    let last_idx = lines.iter().rposition(|l| !l.trim().is_empty()).unwrap();
+    let last_idx = lines
+        .iter()
+        .rposition(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .unwrap();
     let last_line = lines[last_idx].clone();
     let n = last_line.len();
     let b1 = if &last_line[n - 1..n] == "0" {
@@ -651,4 +654,180 @@ fn base16_mode3_pure_hex_arbitrary_line_breaks_compatibility() {
         decode_auto(flipped_hex.as_bytes()),
         Err(Error::ChecksumMismatch { .. })
     ));
+}
+
+#[test]
+fn base16_full_scan_reports_all_errors_and_actionable_hints_without_parity() {
+    let backup = sample_backup();
+    let b16 = backup.encode_base16(None).unwrap();
+
+    // Introduce 4 simultaneous errors across lines 02, 04, 05 (missing), and 06:
+    // - line 02: 2-byte RS error (must hint about '?')
+    // - line 04: invalid hex 'O' (must hint "did you mean '0'?")
+    // - line 05: missing line
+    // - line 06: dropped 1 hex digit -> 37 hex digits (must mention 38 hex digits for a full line)
+    let damaged: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("05:"))
+        .map(|l| {
+            if l.starts_with("02:") {
+                let mut s = l.to_string();
+                s.replace_range(4..8, "FFFF");
+                s
+            } else if l.starts_with("04:") {
+                let mut s = l.to_string();
+                s.replace_range(4..5, "O");
+                s
+            } else if l.starts_with("06:") {
+                l[..l.len() - 1].to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+
+    let err = decode_base16_to_raw(&damaged).unwrap_err();
+    match &err {
+        Error::Base16LineError {
+            line_number,
+            reason,
+        } => {
+            assert_eq!(*line_number, 2);
+            assert!(
+                reason.contains("replace uncertain hex digits with '?'"),
+                "missing '?' hint: {reason}"
+            );
+            assert!(
+                reason.contains("3 additional line error(s) found"),
+                "expected 3 additional errors: {reason}"
+            );
+            assert!(
+                reason.contains("line 4:") && reason.contains("did you mean '0'?"),
+                "missing line 4 'O'->'0' hint: {reason}"
+            );
+            assert!(
+                reason.contains("line 5:") && reason.contains("missing line 5"),
+                "missing line 5 report: {reason}"
+            );
+            assert!(
+                reason.contains("line 6:") && reason.contains("37") && reason.contains("38"),
+                "missing line 6 length hint: {reason}"
+            );
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn base16_mode2_full_scan_reports_multiple_errors_and_typo_hints() {
+    let backup = sample_backup();
+    let raw = backup.encode_raw().unwrap();
+
+    let mut lines: Vec<String> = Vec::new();
+    for chunk in raw.chunks(16) {
+        let hex: String = chunk.iter().map(|b| format!("{b:02X}")).collect();
+        let [p0, p1, p2] = rs3_parity(chunk);
+        lines.push(format!("{hex}  {p0:02X}{p1:02X}{p2:02X}"));
+    }
+
+    // Two invalid-char lines ('O' and 'l') reported together.
+    let mut bad_chars = lines.clone();
+    bad_chars[1].replace_range(0..1, "O");
+    bad_chars[3].replace_range(0..1, "l");
+    let err_chars = decode_base16_to_raw(&bad_chars.join("\n")).unwrap_err();
+    let msg_chars = err_chars.to_string();
+    assert!(msg_chars.contains("line 2") && msg_chars.contains("did you mean '0'?"));
+    assert!(msg_chars.contains("line 4") && msg_chars.contains("did you mean '1'?"));
+
+    // Two 2-byte RS errors on physical lines 2 and 5 reported together.
+    let mut bad_rs = lines;
+    bad_rs[1].replace_range(0..4, "0000");
+    bad_rs[4].replace_range(0..4, "0000");
+    let err_rs = decode_base16_to_raw(&bad_rs.join("\n")).unwrap_err();
+    let msg_rs = err_rs.to_string();
+    assert!(msg_rs.contains("line 2") && msg_rs.contains("line 5"));
+    assert!(msg_rs.contains("1 additional line error(s) found"));
+}
+
+#[test]
+fn base16_parity_failure_reports_exact_recovery_gap_and_damaged_parity() {
+    let backup = sample_backup();
+    let meta = Base16Meta {
+        has_unencrypted: false,
+        parity_lines: 3,
+    };
+    let b16 = backup.encode_base16(Some(&meta)).unwrap();
+
+    // 3 bad/missing data lines (01 missing, 04 2-byte RS error, 06 invalid 'O')
+    // + 1 damaged parity line (P03) leaving 2 usable parity lines (P01, P02) -> gap = 1!
+    let damaged: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("01:"))
+        .map(|l| {
+            if l.starts_with("04:") {
+                "04: 0000 0000 0000 0000 0000 0000 0000 0000  123456".to_string()
+            } else if l.starts_with("06:") {
+                let mut s = l.to_string();
+                s.replace_range(4..5, "O");
+                s
+            } else if l.starts_with("P03:") {
+                "P03: 0000 0000 0000 0000 0000 0000 0000 0000  123456".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+
+    let err = decode_base16_to_raw(&damaged).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("3 data line(s) damaged/missing (01, 04, 06)"),
+        "msg: {msg}"
+    );
+    assert!(
+        msg.contains("only 2 valid parity line(s) available (P01, P02)"),
+        "msg: {msg}"
+    );
+    assert!(msg.contains("line 01: missing"), "msg: {msg}");
+    assert!(
+        msg.contains("line 04:") && msg.contains("replace uncertain hex digits with '?'"),
+        "msg: {msg}"
+    );
+    assert!(
+        msg.contains("line 06:") && msg.contains("did you mean '0'?"),
+        "msg: {msg}"
+    );
+    assert!(msg.contains("line P03:"), "msg: {msg}");
+    assert!(
+        msg.contains("fix or recover any 1 line(s) above (including damaged parity lines)"),
+        "msg: {msg}"
+    );
+
+    // When ALL parity lines are damaged (0 valid parity lines), report 0 valid parity + hint.
+    let zero_valid_parity: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("02:"))
+        .map(|l| {
+            if l.starts_with("P0") {
+                let prefix = &l[..4];
+                format!("{prefix} 0000 0000 0000 0000 0000 0000 0000 0000  123456")
+            } else {
+                l.to_string()
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+
+    let err0 = decode_base16_to_raw(&zero_valid_parity).unwrap_err();
+    let msg0 = err0.to_string();
+    assert!(
+        msg0.contains("0 valid parity line(s) available"),
+        "msg0: {msg0}"
+    );
+    assert!(
+        msg0.contains("restores +1 line of recovery capacity"),
+        "msg0: {msg0}"
+    );
 }

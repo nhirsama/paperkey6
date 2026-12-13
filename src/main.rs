@@ -10,7 +10,7 @@ use paperkey6::armor::{ARMOR_PRIVATE_KEY, decode_maybe_armored, encode_armor};
 use paperkey6::error::{Error, Result};
 use paperkey6::format::{
     Backup, BackupFormat, Base16Meta, RecoveryReport, decode_auto_with_report,
-    decode_base16_to_raw_with_report, format_fpr_grouped,
+    decode_base16_to_raw_with_report, format_fpr_grouped, format_parity_index_list,
 };
 use paperkey6::openpgp::{
     ExtractOptions, extract_from_tsk, inspect_v6_secret_protection, restore_to_tsk,
@@ -223,6 +223,10 @@ fn run(cli: Cli) -> Result<()> {
             if !recovery.is_clean() {
                 println!("Recovery:    {}", format_recovery_summary(&recovery));
             }
+            println!(
+                "Redundancy:  {}",
+                format_redundancy_summary(detected_fmt, &recovery)
+            );
             println!("Payload:     {} bytes (raw)", raw.len());
             println!("Primary:     {}", format_fpr_grouped(&backup.primary_fpr));
             if let Some(sec) = &backup.primary_secret {
@@ -305,6 +309,57 @@ fn format_recovery_summary(report: &RecoveryReport) -> String {
         parts.push("anti-miscorrection fallback".into());
     }
     parts.join("; ")
+}
+
+fn format_redundancy_summary(format: BackupFormat, report: &RecoveryReport) -> String {
+    match format {
+        BackupFormat::Raw => "none (raw binary; 64-bit SHA-256 checksum only)".into(),
+        BackupFormat::Base16 if !report.has_per_line_rs => {
+            "none (pure hex; 64-bit SHA-256 checksum only)".into()
+        }
+        BackupFormat::Base16 => {
+            let usable = report.usable_parity_lines.len();
+            let damaged = report.damaged_parity_lines.len();
+            if usable == 0 && damaged == 0 {
+                return "per-line RS(L+3, L) (1B auto / 3B '?' per line); no cross-line parity"
+                    .into();
+            }
+            if usable == 0 {
+                let dmg_list = format_parity_index_list(&report.damaged_parity_lines);
+                return format!(
+                    "per-line RS(L+3, L); 0 usable cross-line parity lines ({damaged} damaged: {dmg_list})"
+                );
+            }
+
+            let usable_list = format_parity_index_list(&report.usable_parity_lines);
+            let used = report.parity_recovered_lines.len();
+            let spare = usable.saturating_sub(used);
+            let line_word = if usable == 1 { "line" } else { "lines" };
+            let dmg_note = if damaged > 0 {
+                format!(
+                    "; {damaged} damaged: {}",
+                    format_parity_index_list(&report.damaged_parity_lines)
+                )
+            } else {
+                String::new()
+            };
+
+            if used == 0 {
+                let kind = if damaged > 0 {
+                    "usable parity"
+                } else {
+                    "cross-line parity"
+                };
+                format!(
+                    "per-line RS(L+3, L) + {usable} {kind} {line_word} ({usable_list}{dmg_note}; survives any {usable} lost {line_word})"
+                )
+            } else {
+                format!(
+                    "per-line RS(L+3, L) + {usable} usable parity {line_word} ({usable_list}{dmg_note}; {used} used, {spare} spare remaining)"
+                )
+            }
+        }
+    }
 }
 
 fn emit_recovery_notes(report: &RecoveryReport) {

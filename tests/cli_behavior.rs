@@ -316,15 +316,17 @@ fn cli_unencrypted_warning_banner_in_base16() {
     // Must fail without --allow-unencrypted.
     assert!(!run_paperkey6(&["extract"], Some(&tsk)).status.success());
 
-    // Must succeed with --allow-unencrypted and emit visible warning in both output & stderr.
+    // Must succeed with --allow-unencrypted and emit visible warning in both output & stderr,
+    // without a passphrase hint line.
     let out = run_paperkey6(&["extract", "--allow-unencrypted"], Some(&tsk));
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.contains("WARNING: CONTAINS UNENCRYPTED SECRET KEY MATERIAL"));
+    assert!(!stdout.contains("Passphrase hint:"));
     assert!(stderr.contains("UNENCRYPTED"));
 
-    // Encrypted key must NOT emit the unencrypted warning.
+    // Encrypted key must NOT emit the unencrypted warning, and MUST emit the passphrase hint line.
     let p_pub2 = make_v6_pub_body(27, &[0xCCu8; 32]);
     let mut p_enc = p_pub2;
     p_enc.extend_from_slice(&make_aead_secret_tail(0xDD, 32));
@@ -332,7 +334,9 @@ fn cli_unencrypted_warning_banner_in_base16() {
     encode_new_format_packet(TAG_SECRET_KEY, &p_enc, &mut enc_tsk).unwrap();
     let enc_out = run_paperkey6(&["extract"], Some(&enc_tsk));
     assert!(enc_out.status.success());
-    assert!(!String::from_utf8_lossy(&enc_out.stdout).contains("UNENCRYPTED"));
+    let enc_stdout = String::from_utf8_lossy(&enc_out.stdout);
+    assert!(!enc_stdout.contains("UNENCRYPTED"));
+    assert!(enc_stdout.contains("# Passphrase hint: "));
 }
 
 #[test]
@@ -630,4 +634,109 @@ fn cli_extract_parity_and_damaged_paper_restore() {
     );
     assert_eq!(res.stdout, tsk);
     assert!(String::from_utf8_lossy(&res.stderr).contains("Reed-Solomon FEC repaired backup"));
+}
+
+#[test]
+fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
+    let (tsk, _) = make_synthetic_keypair();
+
+    // 1. Raw binary backup -> no FEC redundancy.
+    let raw = run_paperkey6(&["extract", "-f", "raw"], Some(&tsk)).stdout;
+    let insp_raw = run_paperkey6(&["inspect"], Some(&raw));
+    assert!(insp_raw.status.success());
+    let out_raw = String::from_utf8_lossy(&insp_raw.stdout);
+    assert!(
+        out_raw.contains("Redundancy:  none (raw binary; 64-bit SHA-256 checksum only)"),
+        "stdout: {out_raw}"
+    );
+
+    // 2. Pure hex (Mode 3) -> no FEC redundancy.
+    let pure_hex: String = raw.iter().map(|b| format!("{b:02X}")).collect();
+    let insp_hex = run_paperkey6(&["inspect"], Some(pure_hex.as_bytes()));
+    assert!(insp_hex.status.success());
+    let out_hex = String::from_utf8_lossy(&insp_hex.stdout);
+    assert!(
+        out_hex.contains("Redundancy:  none (pure hex; 64-bit SHA-256 checksum only)"),
+        "stdout: {out_hex}"
+    );
+
+    // 3. Default base16 -> per-line RS only.
+    let b16 = run_paperkey6(&["extract"], Some(&tsk)).stdout;
+    let insp_b16 = run_paperkey6(&["inspect"], Some(&b16));
+    assert!(insp_b16.status.success());
+    let out_b16 = String::from_utf8_lossy(&insp_b16.stdout);
+    assert!(
+        out_b16.contains(
+            "Redundancy:  per-line RS(L+3, L) (1B auto / 3B '?' per line); no cross-line parity"
+        ),
+        "stdout: {out_b16}"
+    );
+
+    // 4. Base16 with --parity 4 (clean) -> reports 4 cross-line parity lines (P01..P04).
+    let b16_p4 =
+        String::from_utf8(run_paperkey6(&["extract", "--parity", "4"], Some(&tsk)).stdout).unwrap();
+    let insp_p4 = run_paperkey6(&["inspect"], Some(b16_p4.as_bytes()));
+    assert!(insp_p4.status.success());
+    let out_p4 = String::from_utf8_lossy(&insp_p4.stdout);
+    assert!(
+        out_p4.contains(
+            "Redundancy:  per-line RS(L+3, L) + 4 cross-line parity lines (P01..P04; survives any 4 lost lines)"
+        ),
+        "stdout: {out_p4}"
+    );
+
+    // 5. Lose 2 data lines + damage P02 -> 3 usable parity lines (P01, P03, P04; 2 used, 1 spare remaining).
+    let partial_damage: String = b16_p4
+        .lines()
+        .filter(|l| !l.starts_with("01:") && !l.starts_with("03:"))
+        .map(|l| {
+            if l.starts_with("P02:") {
+                "P02: 0000 0000 0000 0000 0000 0000 0000 0000  123456"
+            } else {
+                l
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let insp_partial = run_paperkey6(&["inspect"], Some(partial_damage.as_bytes()));
+    assert!(
+        insp_partial.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&insp_partial.stderr)
+    );
+    let out_partial = String::from_utf8_lossy(&insp_partial.stdout);
+    assert!(
+        out_partial.contains(
+            "Redundancy:  per-line RS(L+3, L) + 3 usable parity lines (P01, P03, P04; 1 damaged: P02; 2 used, 1 spare remaining)"
+        ),
+        "stdout: {out_partial}"
+    );
+
+    // 6. Lose 5 data lines with only 4 parity lines -> CLI inspect reports exact 1-line gap.
+    let too_many_lost: String = b16_p4
+        .lines()
+        .filter(|l| {
+            !l.starts_with("01:")
+                && !l.starts_with("02:")
+                && !l.starts_with("03:")
+                && !l.starts_with("04:")
+                && !l.starts_with("05:")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let insp_fail = run_paperkey6(&["inspect"], Some(too_many_lost.as_bytes()));
+    assert!(!insp_fail.status.success());
+    let stderr_fail = String::from_utf8_lossy(&insp_fail.stderr);
+    assert!(
+        stderr_fail.contains("5 data line(s) damaged/missing (01, 02, 03, 04, 05)"),
+        "stderr: {stderr_fail}"
+    );
+    assert!(
+        stderr_fail.contains("only 4 valid parity line(s) available (P01..P04)"),
+        "stderr: {stderr_fail}"
+    );
+    assert!(
+        stderr_fail.contains("fix or recover any 1 line(s) above"),
+        "stderr: {stderr_fail}"
+    );
 }
