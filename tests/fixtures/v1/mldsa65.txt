@@ -1,0 +1,94 @@
+# OpenPGP v6 (RFC 9580) secret key backup -- paperkey6 v0.1.0 (PK6 v1)
+# Keys: 1 primary, 3 subkeys | 628 octets | 01..40 (+P01..P04)
+# Date: ____________ | Passphrase hint: ______________________________
+# Restore: paperkey6 restore --pubring <PUB.asc> --secrets <FILE> -o sec.asc
+# Damaged? Use '?' for illegible hex (up to 3 octets/line) or omit lost lines.
+
+# Header (16 octets)
+01: 504B 3601 0103 0000 815C 7245 B1CD 41C7  D4F51F
+
+# Primary Fingerprint (32 octets)
+02: 726A 7E61 998B 5EE3 A010 1F68 7891 F791  A4B2F6
+03: 635B F83D EF4B D0EA 71D8 39AC 7A34 53CD  AD3715
+
+# Subkey 1 Fingerprint (32 octets)
+04: 2919 201D BB9D 9A04 2EFC BFEC 75F4 6695  CAEA66
+05: 9AE8 E333 7D9E 4616 D639 92E0 E849 61F7  CCB0C7
+
+# Subkey 2 Fingerprint (32 octets)
+06: 1B36 3F0F E95A B30D F0E0 9387 FC54 7F4B  E85B3B
+07: 1C8A 0776 2483 7502 3CC2 53AC 6AC3 693B  6F8022
+
+# Subkey 3 Fingerprint (32 octets)
+08: 5A2A CF12 A4DF CD2B C5AA F766 40E1 83CE  A2FA7A
+09: B141 0A95 C7A9 2A18 BC74 A002 25AD 9F0E  263B5D
+
+# Secret Key Data (484 octets)
+10: 006F FD1D 0702 0B03 08B8 04ED 9A4E 0F2B  2E3A3F
+11: A2FF F8E0 943F CA80 B628 3323 5EFF 0991  F7987C
+12: C15D 613B 1190 918F 709F 727F DDC4 4E55  7BC90B
+13: AC83 2856 5BBE 56CB 85D4 0496 DE42 7AAD  AD0E02
+
+14: 2F1C BFA8 9A1A 207B 31D0 462E EE2E 0770  24EB0E
+15: 5D4D 8F0C E07D A9D8 BB50 8848 E2AE B3A4  888106
+16: CFBB 62AA 4D15 69AC FACF 05FF C345 6A7D  C4FC47
+17: F800 6FFD 1D07 020B 0308 77EF D655 C1E8  E8C068
+
+18: BEE4 FF86 7CB2 6B54 C295 570F E2B0 F528  24C0B6
+19: EE61 D605 8C10 797D 29E9 3CF4 7F98 1548  54C1E3
+20: B168 C992 BBA3 D794 5BD2 078C 5EFD 1463  6087E8
+21: 1C13 F24F 4402 1780 1BF4 1E72 8C30 CB2D  DC97F1
+
+22: AFBF A84D CD4F DC5E C33A 0B70 8CE0 86F8  7F2339
+23: D2EF 6F3F CB76 76E2 B24D 8826 40C8 2777  A38CE2
+24: 203A 006F FD1D 0702 0B03 08BF 5E82 21AC  66E7FF
+25: 1354 7AFF B2A3 F043 FB96 E1DB F34B E6B1  7D2C89
+
+26: C87D 39CF 64B1 7C93 B943 EEA4 B13B 607B  371C73
+27: 62CA 8A77 2DCA 6229 B7BE BBAA 0B64 07D6  BC18FB
+28: CA40 EA37 9C8F DFC4 6430 878E B46E C6F7  3B16C4
+29: 2530 0A1A 59BA 7C51 E825 0AA3 B836 459D  C3417B
+
+30: 4059 5055 690F 938A 83D9 1382 C005 8320  A2AEC2
+31: D751 A000 8FFD 1D07 020B 0308 E17F 21FC  7E88F9
+32: 4C16 8799 FF05 0901 1126 570A C8E4 5016  E66737
+33: A34E 7762 1167 D892 40AA 10E8 6F8F CB47  1977D4
+
+34: EC49 180F 5835 3B97 DAC6 0380 3BBF EEF9  9ACF2A
+35: DF29 8F17 C257 F3E7 C422 BF47 7B84 1B32  6DC08A
+36: 514D E040 F297 C4E4 27B3 8539 976C 48FF  5E27E4
+37: 4BED D635 FCFC 73C1 849A 78B1 68E9 7004  E0EDD8
+
+38: 6F62 C357 039A 350E 1937 F996 D782 2396  14E26C
+39: 6998 E18A 36EB 9169 1A9D 2300 8F15 7848  7834FD
+40: 2450 F959                                BD375E
+
+# Cross-line RS Parity (recovers any 4 lost lines)
+P01: 5522 C91C A90F BFB9 EC48 9D12 8CB8 F080  E756DC
+P02: 1F40 8430 B2BE E83F 307A 6F3D 8660 1CAC  6D4152
+P03: 8A99 2AE7 053C 1072 438A 227A ED05 8E1D  63EFE3
+P04: 6FE2 2928 58B0 EDE9 6E28 3180 ECC5 4CD3  0482A7
+
+# --- Format & Manual Recovery Specification ---
+# File format (big-endian; "||" = octet concatenation):
+# a)  4 octets: Magic and version (0x504B3601 = "PK6" || 0x01)
+# b)  1 octet:  Flags (bit 0 = 1 iff primary secret present; bits 1..7 = 0)
+# c)  1 octet:  Subkey count K (0..255)
+# d)  2 octets: Reserved (0x0000)
+# e)  8 octets: MSB_64(SHA-256(a || b || c || d || f || g))
+# f) 32*(1+K) octets: v6 SHA-256 fingerprints (primary, then K subkeys)
+# g)  Variable: (BE16(|sec|) || sec) repeated bit_0(Flags)+K times, where sec
+#     is the RFC 9580 Tag 5/7 secret tail starting at the S2K usage octet.
+#
+# Recovery without paperkey6: strip the last 3 octets of each numbered data line
+# (ignoring P01..PK) to get raw bytes (a..g). Match each fingerprint in (f) via
+# v6 FPR = SHA-256(0x9B || BE32(|pub|) || pub) to Tag 6/14 in the public key,
+# append its sec to pub, change Tag 6->5 (14->7), and update the packet length.
+#
+# Line suffix (3 octets): systematic RS(L+3, L) over GF(2^8),
+#   p(x) = x^8+x^4+x^3+x^2+1 (0x11D), alpha = 2,
+#   g(x) = (x-1)(x-2)(x-4) = x^3 + 0x07*x^2 + 0x0E*x + 0x08.
+#
+# Cross-line Cauchy RS parity (P01..P04, GF(2^8), 0x11D):
+#   D_r (r = 0..39): 16-octet data rows (last row 0x00-padded); c = 0..15:
+#   P_{j,c} = SUM_{r=0..39} ((255 - j) XOR r)^(-1) * D_{r,c}  (j = 0..3)

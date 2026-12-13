@@ -1,0 +1,51 @@
+# OpenPGP v6 (RFC 9580) secret key backup -- paperkey6 v0.1.0 (PK6 v1)
+# Keys: 1 primary, 0 subkeys | 129 octets | 01..09 (+P01..P04)
+# Date: ____________ | Passphrase hint: ______________________________
+# Restore: paperkey6 restore --pubring <PUB.asc> --secrets <FILE> -o sec.asc
+# Damaged? Use '?' for illegible hex (up to 3 octets/line) or omit lost lines.
+
+# Header (16 octets)
+01: 504B 3601 0100 0000 5833 A5BE 135D 8AEB  2B1A43
+
+# Primary Fingerprint (32 octets)
+02: CFCA F279 01CC 65CC 2F00 195A 72D9 33D3  F8BF8A
+03: 499C FD20 B365 C025 E137 40AE 7704 C950  03D03A
+
+# Secret Key Data (81 octets)
+04: 004F FD1D 0702 0B03 0827 7D3E EA98 9B16  9D48E4
+05: F5FF BCE2 8101 AE1F DC3C 153D 79F6 0961  CF28AD
+06: D932 1B22 3BEA 9782 F921 1EF9 A673 7AB1  3F2028
+07: C623 846E 5B97 2CE9 5320 2DEF 02B0 D6B1  6C0806
+
+08: AEBA 25BF 4494 B40A F5C0 787C 4384 3381  E9EFA2
+09: AE                                       6DDA19
+
+# Cross-line RS Parity (recovers any 4 lost lines)
+P01: 1135 4068 4450 7552 C529 2AE2 C3F6 688D  855719
+P02: 992C 49CD 3D44 B456 D5C3 494A 8BDD 3E12  6FE44E
+P03: 70E1 8A0B BD88 8092 5937 49C5 C64E 9206  81C58D
+P04: 3568 E8DA B64A 31E0 0219 9C8A AC62 8775  1AFE97
+
+# --- Format & Manual Recovery Specification ---
+# File format (big-endian; "||" = octet concatenation):
+# a)  4 octets: Magic and version (0x504B3601 = "PK6" || 0x01)
+# b)  1 octet:  Flags (bit 0 = 1 iff primary secret present; bits 1..7 = 0)
+# c)  1 octet:  Subkey count K (0..255)
+# d)  2 octets: Reserved (0x0000)
+# e)  8 octets: MSB_64(SHA-256(a || b || c || d || f || g))
+# f) 32*(1+K) octets: v6 SHA-256 fingerprints (primary, then K subkeys)
+# g)  Variable: (BE16(|sec|) || sec) repeated bit_0(Flags)+K times, where sec
+#     is the RFC 9580 Tag 5/7 secret tail starting at the S2K usage octet.
+#
+# Recovery without paperkey6: strip the last 3 octets of each numbered data line
+# (ignoring P01..PK) to get raw bytes (a..g). Match each fingerprint in (f) via
+# v6 FPR = SHA-256(0x9B || BE32(|pub|) || pub) to Tag 6/14 in the public key,
+# append its sec to pub, change Tag 6->5 (14->7), and update the packet length.
+#
+# Line suffix (3 octets): systematic RS(L+3, L) over GF(2^8),
+#   p(x) = x^8+x^4+x^3+x^2+1 (0x11D), alpha = 2,
+#   g(x) = (x-1)(x-2)(x-4) = x^3 + 0x07*x^2 + 0x0E*x + 0x08.
+#
+# Cross-line Cauchy RS parity (P01..P04, GF(2^8), 0x11D):
+#   D_r (r = 0..8): 16-octet data rows (last row 0x00-padded); c = 0..15:
+#   P_{j,c} = SUM_{r=0..8} ((255 - j) XOR r)^(-1) * D_{r,c}  (j = 0..3)

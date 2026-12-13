@@ -1,0 +1,102 @@
+# OpenPGP v6 (RFC 9580) secret key backup -- paperkey6 v0.1.0 (PK6 v1)
+# Keys: 1 primary, 3 subkeys | 727 octets | 01..46 (+P01..P04)
+# Date: ____________ | Passphrase hint: ______________________________
+# Restore: paperkey6 restore --pubring <PUB.asc> --secrets <FILE> -o sec.asc
+# Damaged? Use '?' for illegible hex (up to 3 octets/line) or omit lost lines.
+
+# Header (16 octets)
+01: 504B 3601 0103 0000 735B BE6D 75AB 3A9A  76F528
+
+# Primary Fingerprint (32 octets)
+02: 61E3 C1F7 25EC 5D01 12DC EDC1 8ECD 45E1  323A2C
+03: A2F0 6071 949B 76DC 9A48 74A8 2D62 E650  8A45DE
+
+# Subkey 1 Fingerprint (32 octets)
+04: E9BE 1AE9 22FE F1B6 E5D1 8BB1 44EB 2464  EE3808
+05: B7F5 5C9D 49B8 E46F 218F 3327 F303 C226  73DCF8
+
+# Subkey 2 Fingerprint (32 octets)
+06: 6F32 B3F3 21D5 4B07 1E07 4961 987D 567C  C839AA
+07: 4715 7715 970F 9CFD 8990 FA96 B263 3B7F  F3C01A
+
+# Subkey 3 Fingerprint (32 octets)
+08: D7CA 04CA FB70 8140 A3BA 3BB4 5F22 52DF  9C1C7F
+09: 74D7 189B DA01 65B4 0FDE D1F4 2219 5D4D  BF652F
+
+# Secret Key Data (583 octets)
+10: 0088 FD1D 0702 0B03 089D FBC6 1D77 943F  CC8D4D
+11: DEFF DAFA 17E0 496B 121C 723A B2A7 4170  6E8A52
+12: FA1F 99F5 169D 356B 272E 8FF8 D166 3600  321382
+13: E095 2A3C E35C 09D3 FC67 254F 13FD A0D5  6D9998
+
+14: CDA8 EA2A 9B4D B5EF A990 7383 6B2F 4179  048C14
+15: 51F2 9627 CE89 195C 5782 9869 F3DE C2C4  617709
+16: B316 C188 1021 ED4F F410 433C DA21 70B8  0C2FF4
+17: A318 4AB5 7398 1E33 A040 74C2 352D FC25  5397D1
+
+18: B1CF 0EB6 79C4 5627 60F8 0088 FD1D 0702  25855F
+19: 0B03 0882 72F1 739C 320A B1FF 8538 93D9  8111FF
+20: F6A9 0A38 7149 4ACA 09AC 13B0 6769 EC02  620F5E
+21: 4EC9 BF7D 140F 2326 24EC 0569 B471 E15D  7E05FD
+
+22: 9853 E6BA E352 181D 27FB 380D E23D ACA8  02B2A1
+23: 70DD 4896 F767 9A07 269B 0822 DDE7 165A  81F1EF
+24: EA78 A547 FCA6 7C5E 20D7 C5D7 D67E B558  C4E28E
+25: 1A61 21F4 0CA1 DE4A E0C7 960C 1263 A4C1  096F58
+
+26: CC2C 1831 FDB9 4910 2911 1885 5FB4 8221  B3EF65
+27: 684A 7C8B 0088 FD1D 0702 0B03 0838 2EB0  FDD93A
+28: 8827 967F 57FF A193 07AF 376E 579C 9E85  43F947
+29: 1C7E 460D 3FAA 4ECB EF9C 40D5 51E9 BEA6  AF8757
+
+30: 707B 71C6 4ADD 3A18 1453 97EF 88E8 D999  17F7F6
+31: E2C2 5315 C47C D6FB E7CB 1E8E D6B9 9FFA  A7AD4F
+32: E6B7 9135 26D6 58D5 9CDC 7F74 914B 2B64  B80FE1
+33: E135 4EE1 DD0F 5484 86A1 1332 2062 C521  E8D4E5
+
+34: D21D 9C8E 3C61 6703 0182 4FAD 39AA C875  2E5CD9
+35: F225 7240 9406 8BE6 A491 526E 59C0 00A7  52C0BF
+36: FD1D 0702 0B03 0809 C054 6590 4E46 CFFF  C6CAB9
+37: 91C8 375C EE15 97DE 7644 9E8F 4793 0CB2  07E52B
+
+38: 19CF 09FC BAD2 26C3 9B88 4E86 EC1B 7F87  0F4431
+39: 13BC 8B0A F6E1 DBF1 C31C 67A3 48F2 CCFD  20B211
+40: 15A0 3015 59E8 7513 9C7B 152A EBBB FF99  F67926
+41: 0F72 6DA2 F4DC 8E05 105A 4607 66CD EA39  F4DC4A
+
+42: C11A A185 E624 B72F A60D 2CA6 C34A 8C3F  4822D4
+43: AA38 557F 2C10 3A4E 8D50 BD53 A518 B1EA  5D4D35
+44: 5D19 3F3A B7B2 C096 8FED 509D 2B77 AE2E  8625C2
+45: 3D0A 95EA CEF1 5A3D D140 CCDF E08F CA63  131057
+
+46: A1B1 E18B 1967 24                        F28C5E
+
+# Cross-line RS Parity (recovers any 4 lost lines)
+P01: EBAE 5BF0 B041 4102 C783 8816 96A9 5C90  340E4F
+P02: 186D 7E58 EDE5 C69C 12F6 8580 3A5B 0B84  35073C
+P03: 4A68 6F34 6353 8311 B27D 3C2A F9DD 354A  575856
+P04: B076 0D8A C508 FE0B 8623 1933 5976 8497  FAFDCD
+
+# --- Format & Manual Recovery Specification ---
+# File format (big-endian; "||" = octet concatenation):
+# a)  4 octets: Magic and version (0x504B3601 = "PK6" || 0x01)
+# b)  1 octet:  Flags (bit 0 = 1 iff primary secret present; bits 1..7 = 0)
+# c)  1 octet:  Subkey count K (0..255)
+# d)  2 octets: Reserved (0x0000)
+# e)  8 octets: MSB_64(SHA-256(a || b || c || d || f || g))
+# f) 32*(1+K) octets: v6 SHA-256 fingerprints (primary, then K subkeys)
+# g)  Variable: (BE16(|sec|) || sec) repeated bit_0(Flags)+K times, where sec
+#     is the RFC 9580 Tag 5/7 secret tail starting at the S2K usage octet.
+#
+# Recovery without paperkey6: strip the last 3 octets of each numbered data line
+# (ignoring P01..PK) to get raw bytes (a..g). Match each fingerprint in (f) via
+# v6 FPR = SHA-256(0x9B || BE32(|pub|) || pub) to Tag 6/14 in the public key,
+# append its sec to pub, change Tag 6->5 (14->7), and update the packet length.
+#
+# Line suffix (3 octets): systematic RS(L+3, L) over GF(2^8),
+#   p(x) = x^8+x^4+x^3+x^2+1 (0x11D), alpha = 2,
+#   g(x) = (x-1)(x-2)(x-4) = x^3 + 0x07*x^2 + 0x0E*x + 0x08.
+#
+# Cross-line Cauchy RS parity (P01..P04, GF(2^8), 0x11D):
+#   D_r (r = 0..45): 16-octet data rows (last row 0x00-padded); c = 0..15:
+#   P_{j,c} = SUM_{r=0..45} ((255 - j) XOR r)^(-1) * D_{r,c}  (j = 0..3)
