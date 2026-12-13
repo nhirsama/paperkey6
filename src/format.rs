@@ -646,9 +646,10 @@ pub fn decode_base16_to_raw_with_report(
             ..RecoveryReport::default()
         };
         let mut repaired_phys: Vec<usize> = Vec::new();
+        let mut mode2_byte_corrected_indices: HashSet<usize> = HashSet::new();
         let mut mode2_errors: Vec<(usize, String)> = Vec::new();
 
-        for (phys_line, res) in parsed_mode2 {
+        for (data_idx, (phys_line, res)) in parsed_mode2.into_iter().enumerate() {
             match res {
                 Ok((line_data, status)) => {
                     match status {
@@ -656,6 +657,7 @@ pub fn decode_base16_to_raw_with_report(
                         RsLineStatus::ByteCorrected { .. } => {
                             report.byte_corrected_lines.push(phys_line.to_string());
                             repaired_phys.push(phys_line);
+                            mode2_byte_corrected_indices.insert(data_idx + 1);
                         }
                         RsLineStatus::ErasuresRecovered { count } => {
                             report
@@ -675,8 +677,16 @@ pub fn decode_base16_to_raw_with_report(
         }
 
         if mode2_errors.is_empty() {
-            // Guard against single-line RS miscorrection on a 3+ byte corrupted line.
-            if let Some(&first_repaired) = repaired_phys.first()
+            let all_lines_full_16 =
+                !hex_lines.is_empty() && mode2_raw.len() == hex_lines.len() * 16;
+            if let Some(trunc_err) = check_truncated_pk6_v1(
+                &mode2_raw,
+                hex_lines.len(),
+                all_lines_full_16,
+                &mode2_byte_corrected_indices,
+            ) {
+                Some(trunc_err)
+            } else if let Some(&first_repaired) = repaired_phys.first()
                 && mode2_raw.len() >= 51
                 && mode2_raw[0..4] == MAGIC_V1
                 && Backup::decode_raw(&mode2_raw).is_err()
@@ -818,12 +828,16 @@ fn decode_numbered_base16(
             ..RecoveryReport::default()
         };
         let mut repaired_seqs: Vec<usize> = Vec::new();
+        let mut byte_corrected_seqs: HashSet<usize> = HashSet::new();
+        let mut found_lines = 0usize;
+        let mut all_lines_full_16 = true;
         let mut errors: Vec<(usize, String)> = Vec::new();
 
         for (kind, _, rest) in raw_records {
             let RecordKind::Data(seq) = kind else {
                 unreachable!()
             };
+            found_lines += 1;
 
             if seq == expected_seq {
                 seen_seqs.insert(seq);
@@ -886,6 +900,7 @@ fn decode_numbered_base16(
                         RsLineStatus::ByteCorrected { .. } => {
                             report.byte_corrected_lines.push(format!("{seq:02}"));
                             repaired_seqs.push(seq);
+                            byte_corrected_seqs.insert(seq);
                         }
                         RsLineStatus::ErasuresRecovered { count } => {
                             report
@@ -893,6 +908,9 @@ fn decode_numbered_base16(
                                 .push((format!("{seq:02}"), count));
                             repaired_seqs.push(seq);
                         }
+                    }
+                    if line_data.len() != 16 {
+                        all_lines_full_16 = false;
                     }
                     if errors.is_empty() {
                         raw.extend_from_slice(&line_data);
@@ -906,6 +924,14 @@ fn decode_numbered_base16(
 
         if !errors.is_empty() {
             return Err(build_multi_line_error(errors));
+        }
+
+        // Before blaming an auto-corrected line or failing later with a generic SHA-256 mismatch,
+        // check whether trailing data lines were structurally omitted.
+        if let Some(trunc_err) =
+            check_truncated_pk6_v1(&raw, found_lines, all_lines_full_16, &byte_corrected_seqs)
+        {
+            return Err(trunc_err);
         }
 
         // Guard against single-line RS miscorrection on a 3+ byte corrupted line.
@@ -1065,6 +1091,8 @@ fn try_reconstruct_with_parity(
     let present_parity_rows: Vec<(usize, [u8; 16])> =
         usable_parity.iter().map(|&(j, row, _)| (j, row)).collect();
 
+    const MAX_PARITY_SUBSET_ATTEMPTS: usize = 256;
+
     for n in min_n..=max_n {
         // Every non-final present data line must be full 16 bytes.
         if usable_data
@@ -1074,93 +1102,262 @@ fn try_reconstruct_with_parity(
             continue;
         }
         let missing_count = n.saturating_sub(present_data_rows.len());
-        if missing_count > present_parity_rows.len() {
+        let eligible_parity: Vec<(usize, [u8; 16])> = present_parity_rows
+            .iter()
+            .copied()
+            .filter(|&(j, _)| j < MAX_RS_ROWS && (MAX_RS_ROWS - j) >= n)
+            .collect();
+        if missing_count > eligible_parity.len() {
             continue;
         }
 
-        let Ok(recovered_rows) = rs_recover_data_rows(n, &present_data_rows, &present_parity_rows)
-        else {
+        if missing_count == 0 {
+            if let Ok(recovered_rows) = rs_recover_data_rows(n, &present_data_rows, &[])
+                && let Some(res) = finalize_parity_recovery(
+                    n,
+                    recovered_rows,
+                    &usable_data,
+                    &usable_parity,
+                    parity_map,
+                )
+            {
+                return Some(res);
+            }
             continue;
-        };
-
-        let mut padded_raw = Zeroizing::new(Vec::with_capacity(n * 16));
-        for row in &recovered_rows {
-            padded_raw.extend_from_slice(row);
         }
 
-        // Determine exact unpadded raw byte length:
-        // - If final line `n` was present and usable, use its observed byte length directly.
-        // - Otherwise (final line `n` itself was missing/damaged and recovered via RS), infer
-        //   exact length from PK6 v1 header & secret blob length fields and verify zero padding.
-        let exact_len = if let Some(&(_, _, last_len, _)) =
-            usable_data.iter().find(|&&(r, _, _, _)| r + 1 == n)
-        {
-            (n - 1) * 16 + last_len
-        } else {
-            let Some(inferred) = infer_pk6_v1_exact_len(&padded_raw) else {
-                continue;
-            };
-            inferred
-        };
-
-        if Backup::decode_raw(&padded_raw[..exact_len]).is_ok() {
-            // Recompute every present parity row from the verified recovered data so `usable_parity_lines`
-            // only counts parity rows that genuinely match this backup (catching swapped labels or
-            // rows copied from a different backup).
-            let mut verified_parity_lines: Vec<usize> = Vec::new();
-            let mut mismatched_parity_lines: Vec<usize> = Vec::new();
-            let usable_parity_set: HashSet<usize> =
-                usable_parity.iter().map(|&(j, _, _)| j + 1).collect();
-            for &(j, row, _) in &usable_parity {
-                let p_seq = j + 1;
-                if j < MAX_RS_ROWS
-                    && (MAX_RS_ROWS - j) >= n
-                    && rs_encode_parity_row(&recovered_rows, j) == row
-                {
-                    verified_parity_lines.push(p_seq);
-                } else {
-                    mismatched_parity_lines.push(p_seq);
-                }
+        // Try m-element parity subsets (fast path: first m rows), bounded to prevent
+        // combinatorial blow-up while tolerating swapped or mismatched parity rows when extra
+        // redundancy is present.
+        let mut combo: Vec<usize> = (0..missing_count).collect();
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let subset: Vec<(usize, [u8; 16])> =
+                combo.iter().map(|&idx| eligible_parity[idx]).collect();
+            if let Ok(recovered_rows) = rs_recover_data_rows(n, &present_data_rows, &subset)
+                && let Some(res) = finalize_parity_recovery(
+                    n,
+                    recovered_rows,
+                    &usable_data,
+                    &usable_parity,
+                    parity_map,
+                )
+            {
+                return Some(res);
             }
-            let verified_set: HashSet<usize> = verified_parity_lines.iter().copied().collect();
-
-            let mut report = RecoveryReport {
-                has_per_line_rs: true,
-                usable_parity_lines: verified_parity_lines,
-                damaged_parity_lines: parity_map
-                    .keys()
-                    .copied()
-                    .filter(|p_seq| !usable_parity_set.contains(p_seq))
-                    .collect(),
-                mismatched_parity_lines,
-                ..RecoveryReport::default()
-            };
-            let present_set: HashSet<usize> = usable_data.iter().map(|&(r, _, _, _)| r).collect();
-            for r in 0..n {
-                if !present_set.contains(&r) {
-                    report.parity_recovered_lines.push(r + 1);
-                }
+            if attempts >= MAX_PARITY_SUBSET_ATTEMPTS
+                || !next_combination(&mut combo, eligible_parity.len())
+            {
+                break;
             }
-            for &(r, _, _, opt_st) in &usable_data {
-                if let Some(st) = opt_st {
-                    record_line_status(&mut report, &format!("{:02}", r + 1), st);
-                }
-            }
-            if !report.parity_recovered_lines.is_empty() {
-                for &(j, _, opt_st) in &usable_parity {
-                    if verified_set.contains(&(j + 1))
-                        && let Some(st) = opt_st
-                    {
-                        record_line_status(&mut report, &format!("P{:02}", j + 1), st);
-                    }
-                }
-            }
-            padded_raw.truncate(exact_len);
-            return Some((padded_raw, report));
         }
     }
 
     None
+}
+
+fn finalize_parity_recovery(
+    n: usize,
+    recovered_rows: Vec<[u8; 16]>,
+    usable_data: &[(usize, [u8; 16], usize, Option<RsLineStatus>)],
+    usable_parity: &[(usize, [u8; 16], Option<RsLineStatus>)],
+    parity_map: &BTreeMap<usize, ParsedLine>,
+) -> Option<(Zeroizing<Vec<u8>>, RecoveryReport)> {
+    let mut padded_raw = Zeroizing::new(Vec::with_capacity(n * 16));
+    for row in &recovered_rows {
+        padded_raw.extend_from_slice(row);
+    }
+
+    // Determine exact unpadded raw byte length:
+    // - If final line `n` was present and usable, use its observed byte length directly.
+    // - Otherwise (final line `n` itself was missing/damaged and recovered via RS), infer
+    //   exact length from PK6 v1 header & secret blob length fields and verify zero padding.
+    let exact_len =
+        if let Some(&(_, _, last_len, _)) = usable_data.iter().find(|&&(r, _, _, _)| r + 1 == n) {
+            (n - 1) * 16 + last_len
+        } else {
+            infer_pk6_v1_exact_len(&padded_raw)?
+        };
+
+    if Backup::decode_raw(&padded_raw[..exact_len]).is_err() {
+        return None;
+    }
+
+    // Recompute every present parity row from the verified recovered data so `usable_parity_lines`
+    // only counts parity rows that genuinely match this backup (catching swapped labels or rows
+    // copied from a different backup).
+    let mut verified_parity_lines: Vec<usize> = Vec::new();
+    let mut mismatched_parity_lines: Vec<usize> = Vec::new();
+    let usable_parity_set: HashSet<usize> = usable_parity.iter().map(|&(j, _, _)| j + 1).collect();
+    for &(j, row, _) in usable_parity {
+        let p_seq = j + 1;
+        if j < MAX_RS_ROWS
+            && (MAX_RS_ROWS - j) >= n
+            && rs_encode_parity_row(&recovered_rows, j) == row
+        {
+            verified_parity_lines.push(p_seq);
+        } else {
+            mismatched_parity_lines.push(p_seq);
+        }
+    }
+    let verified_set: HashSet<usize> = verified_parity_lines.iter().copied().collect();
+
+    let mut report = RecoveryReport {
+        has_per_line_rs: true,
+        usable_parity_lines: verified_parity_lines,
+        damaged_parity_lines: parity_map
+            .keys()
+            .copied()
+            .filter(|p_seq| !usable_parity_set.contains(p_seq))
+            .collect(),
+        mismatched_parity_lines,
+        ..RecoveryReport::default()
+    };
+    let present_set: HashSet<usize> = usable_data.iter().map(|&(r, _, _, _)| r).collect();
+    for r in 0..n {
+        if !present_set.contains(&r) {
+            report.parity_recovered_lines.push(r + 1);
+        }
+    }
+    for &(r, _, _, opt_st) in usable_data {
+        if let Some(st) = opt_st {
+            record_line_status(&mut report, &format!("{:02}", r + 1), st);
+        }
+    }
+    // Always report per-line repairs performed on verified parity lines so `inspect` surfaces
+    // transcription errors even when all data lines were intact.
+    for &(j, _, opt_st) in usable_parity {
+        if verified_set.contains(&(j + 1))
+            && let Some(st) = opt_st
+        {
+            record_line_status(&mut report, &format!("P{:02}", j + 1), st);
+        }
+    }
+    padded_raw.truncate(exact_len);
+    Some((padded_raw, report))
+}
+
+fn next_combination(indices: &mut [usize], n: usize) -> bool {
+    let k = indices.len();
+    if k == 0 || k > n {
+        return false;
+    }
+    for i in (0..k).rev() {
+        if indices[i] < n - k + i {
+            indices[i] += 1;
+            for j in i + 1..k {
+                indices[j] = indices[j - 1] + 1;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect structurally missing trailing data lines in a no-parity 16-byte-aligned PK6 v1 backup
+/// (Case A and Mode 2) so truncated backups report the missing trailing line(s) instead of a
+/// generic SHA-256 mismatch or falsely blaming an auto-repaired earlier line.
+fn check_truncated_pk6_v1(
+    raw: &[u8],
+    found_lines: usize,
+    all_lines_full_16: bool,
+    byte_corrected_seqs: &HashSet<usize>,
+) -> Option<Error> {
+    if !all_lines_full_16
+        || found_lines == 0
+        || raw.len() != found_lines * 16
+        || raw.len() < HEADER_LEN
+        || raw[0..4] != MAGIC_V1
+        || byte_corrected_seqs.contains(&1)
+    {
+        return None;
+    }
+
+    let flags = raw[4];
+    if (flags & !FLAG_HAS_PRIMARY) != 0 || raw[6..8] != [0, 0] {
+        return None;
+    }
+    let has_primary = (flags & FLAG_HAS_PRIMARY) != 0;
+    let subkey_count = raw[5] as usize;
+    let blob_count = usize::from(has_primary) + subkey_count;
+    if blob_count == 0 {
+        return None;
+    }
+
+    let mut pos = HEADER_LEN.checked_add(32usize.checked_mul(1 + subkey_count)?)?;
+    if pos > raw.len() {
+        let min_bytes = pos.checked_add(3usize.checked_mul(blob_count)?)?;
+        return Some(build_incomplete_backup_error(
+            found_lines,
+            min_bytes.div_ceil(16),
+            false,
+        ));
+    }
+
+    for idx in 0..blob_count {
+        if pos + 2 > raw.len() {
+            let remaining = blob_count - idx;
+            let min_bytes = pos.checked_add(3usize.checked_mul(remaining)?)?;
+            return Some(build_incomplete_backup_error(
+                found_lines,
+                min_bytes.div_ceil(16),
+                false,
+            ));
+        }
+        let seq_hi = pos / 16 + 1;
+        let seq_lo = (pos + 1) / 16 + 1;
+        if byte_corrected_seqs.contains(&seq_hi) || byte_corrected_seqs.contains(&seq_lo) {
+            return None;
+        }
+        let len = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+        if len == 0 {
+            return None;
+        }
+        pos = pos.checked_add(2 + len)?;
+    }
+
+    if pos > raw.len() {
+        let expected_lines = pos.div_ceil(16);
+        if expected_lines > found_lines {
+            return Some(build_incomplete_backup_error(
+                found_lines,
+                expected_lines,
+                true,
+            ));
+        }
+    }
+    None
+}
+
+fn build_incomplete_backup_error(found_lines: usize, expected_lines: usize, exact: bool) -> Error {
+    let first_missing = found_lines + 1;
+    let mut reason = if exact {
+        format!("incomplete backup: expected {expected_lines} data lines, found {found_lines}")
+    } else {
+        format!(
+            "incomplete backup: expected at least {expected_lines} data lines, found {found_lines}"
+        )
+    };
+    if exact {
+        let missing = expected_lines - found_lines;
+        if missing <= 8 {
+            for seq in first_missing..=expected_lines {
+                let _ = write!(reason, "\n  line {seq:02}: missing");
+            }
+        } else {
+            let _ = write!(
+                reason,
+                "\n  lines {first_missing:02}..{expected_lines:02}: missing ({missing} lines)"
+            );
+        }
+    } else {
+        let _ = write!(reason, "\n  lines {first_missing:02}..: missing");
+    }
+    Error::Base16LineError {
+        line_number: first_missing,
+        reason,
+    }
 }
 
 fn record_line_status(report: &mut RecoveryReport, label: &str, status: RsLineStatus) {

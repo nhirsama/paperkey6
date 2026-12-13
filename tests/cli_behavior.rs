@@ -785,4 +785,33 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
         .collect();
     let insp_swapped_lost = run_paperkey6(&["inspect"], Some(swapped_and_lost.as_bytes()));
     assert!(!insp_swapped_lost.status.success());
+
+    // 8. Intact data + 1-byte '??' erasure on P01 -> inspect must still report P01's repair!
+    let p01_erased: String = b16_p2
+        .lines()
+        .map(|l| {
+            if l.starts_with("P01:") {
+                let mut s = l.to_string();
+                s.replace_range(5..7, "??");
+                format!("{s}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let insp_p01_rep = run_paperkey6(&["inspect"], Some(p01_erased.as_bytes()));
+    assert!(
+        insp_p01_rep.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&insp_p01_rep.stderr)
+    );
+    let out_p01_rep = String::from_utf8_lossy(&insp_p01_rep.stdout);
+    assert!(
+        out_p01_rep.contains("Recovery:    recovered '?' erasures on line(s) P01 (1 B)"),
+        "stdout: {out_p01_rep}"
+    );
+    assert!(
+        out_p01_rep.contains("2 cross-line parity lines (P01, P02; survives any 2 lost lines)"),
+        "stdout: {out_p01_rep}"
+    );
 }

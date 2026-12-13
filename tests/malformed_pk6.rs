@@ -934,4 +934,157 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
     assert_eq!(report.usable_parity_lines, vec![3, 4]);
     assert_eq!(report.mismatched_parity_lines, vec![1, 2]);
     assert!(report.damaged_parity_lines.is_empty());
+
+    // Case 4: Swapped P01/P02 (both mismatched, valid per-line RS) + intact P03/P04 + 2 missing
+    // data lines (01 and 04) -> bounded subset search skips bad P01/P02 and recovers via P03/P04!
+    let swapped_and_missing2: String = swapped_p1_p2
+        .lines()
+        .filter(|l| !l.starts_with("01:") && !l.starts_with("04:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let (rec2, rep2) = decode_base16_to_raw_with_report(&swapped_and_missing2).unwrap();
+    assert_eq!(rec2.as_slice(), raw.as_slice());
+    assert_eq!(rep2.parity_recovered_lines, vec![1, 4]);
+    assert_eq!(rep2.usable_parity_lines, vec![3, 4]);
+    assert_eq!(rep2.mismatched_parity_lines, vec![1, 2]);
+}
+
+#[test]
+fn base16_spec_vector_mismatched_p01_recovers_via_p02_and_reports_parity_repairs() {
+    // Official 60-byte SPEC test vector with P01 mistakenly copied from P02 (passing per-line RS),
+    // while P02 is intact and data line 01 is missing -> must recover via P02 regardless of order!
+    let mislabeled_p01_missing_01 = "\
+02: 0001 0203 0405 0607 0809 0A0B 0C0D 0E0F  B16DDC
+03: 1011 1213 1415 1617 1819 1A1B 1C1D 1E1F  5E055B
+04: 000A 00A1 A2A3 A4A5 A6A7 A8A9            8AB293
+P01: E6CA 6B4D F8FB A7DA 5D26 C714 FCF1 702F  BEBF8F
+P02: E6CA 6B4D F8FB A7DA 5D26 C714 FCF1 702F  BEBF8F
+";
+    let (raw, rep) = decode_base16_to_raw_with_report(mislabeled_p01_missing_01).unwrap();
+    assert_eq!(raw.len(), 60);
+    assert_eq!(rep.parity_recovered_lines, vec![1]);
+    assert_eq!(rep.usable_parity_lines, vec![2]);
+    assert_eq!(rep.mismatched_parity_lines, vec![1]);
+
+    // Intact data + P01 has '??' erasure -> RecoveryReport must report P01's erasure repair!
+    let intact_with_p01_erasure = "\
+01: 504B 3601 0100 0000 142A 4F86 5DDC C58F  78046D
+02: 0001 0203 0405 0607 0809 0A0B 0C0D 0E0F  B16DDC
+03: 1011 1213 1415 1617 1819 1A1B 1C1D 1E1F  5E055B
+04: 000A 00A1 A2A3 A4A5 A6A7 A8A9            8AB293
+P01: ??FB DD7D 5C5F A15F BA76 1E68 4645 F69A  6CE769
+P02: E6CA 6B4D F8FB A7DA 5D26 C714 FCF1 702F  BEBF8F
+";
+    let (raw2, rep2) = decode_base16_to_raw_with_report(intact_with_p01_erasure).unwrap();
+    assert_eq!(raw2.as_slice(), raw.as_slice());
+    assert!(!rep2.is_clean());
+    assert_eq!(rep2.erasure_recovered_lines, vec![("P01".to_string(), 1)]);
+    assert_eq!(rep2.usable_parity_lines, vec![1, 2]);
+}
+
+#[test]
+fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() {
+    // 30-line backup without cross-line parity (`--parity 0`).
+    let backup = Backup {
+        primary_fpr: [0x22u8; 32],
+        primary_secret: Some(Zeroizing::new(
+            std::iter::once(0xFD).chain(vec![0x5Au8; 421]).collect(),
+        )),
+        subkeys: vec![],
+    };
+    let b16 = backup.encode_base16(None).unwrap();
+
+    // 1. Delete line 30 only -> must report missing line 30 instead of generic SHA-256 mismatch.
+    let drop_30: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("30:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err1 = decode_base16_to_raw(&drop_30).unwrap_err();
+    match &err1 {
+        Error::Base16LineError {
+            line_number,
+            reason,
+        } => {
+            assert_eq!(*line_number, 30);
+            assert!(
+                reason.contains("incomplete backup: expected 30 data lines, found 29"),
+                "reason: {reason}"
+            );
+            assert!(reason.contains("line 30: missing"), "reason: {reason}");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // 2. Replace 1 byte on line 02 with '??' AND delete line 30 -> must report missing line 30,
+    //    NOT falsely blame line 02 for 3+ corrupted bytes!
+    let erasure_02_drop_30: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("30:"))
+        .map(|l| {
+            if l.starts_with("02:") {
+                let mut s = l.to_string();
+                s.replace_range(4..6, "??");
+                s
+            } else {
+                l.to_string()
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err2 = decode_base16_to_raw(&erasure_02_drop_30).unwrap_err();
+    match &err2 {
+        Error::Base16LineError {
+            line_number,
+            reason,
+        } => {
+            assert_eq!(*line_number, 30);
+            assert!(
+                reason.contains("incomplete backup: expected 30 data lines, found 29"),
+                "reason: {reason}"
+            );
+            assert!(reason.contains("line 30: missing"), "reason: {reason}");
+            assert!(
+                !reason.contains("3+ corrupted bytes"),
+                "must not blame line 02: {reason}"
+            );
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // 3. Delete lines 29 and 30 with a 1-byte typo on line 02 -> reports lines 29 and 30 missing.
+    let typo_02_drop_29_30: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("29:") && !l.starts_with("30:"))
+        .map(|l| {
+            if l.starts_with("02:") {
+                let mut s = l.to_string();
+                s.replace_range(4..6, "FF");
+                s
+            } else {
+                l.to_string()
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err3 = decode_base16_to_raw(&typo_02_drop_29_30).unwrap_err();
+    let msg3 = err3.to_string();
+    assert!(
+        msg3.contains("incomplete backup: expected 30 data lines, found 28"),
+        "msg3: {msg3}"
+    );
+    assert!(msg3.contains("line 29: missing") && msg3.contains("line 30: missing"));
+
+    // 4. Truncated inside fingerprint table (only lines 01..02) -> reports expected at least ...
+    let only_01_02: String = b16
+        .lines()
+        .filter(|l| l.starts_with("01:") || l.starts_with("02:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err4 = decode_base16_to_raw(&only_01_02).unwrap_err();
+    let msg4 = err4.to_string();
+    assert!(
+        msg4.contains("incomplete backup: expected at least") && msg4.contains("found 2"),
+        "msg4: {msg4}"
+    );
 }
