@@ -2,20 +2,23 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An OpenPGP v6 (RFC 9580 / RFC 9980) implementation of the `paperkey` approach for paper backups of secret keys.
+A `paperkey`-style utility for backing up OpenPGP v6 (RFC 9580 / RFC 9980) secret keys on paper.
 
-Public keys, user IDs, and signatures are stripped; only fingerprints and raw secret packets are kept. Works without decrypting the key.
+Public keys, user IDs, and signatures are stripped, keeping only fingerprints and the original secret key material. Recombine with the matching public key certificate to restore—without ever decrypting the key.
 
 - **Format specification**: [SPEC.md](SPEC.md) ([简体中文](SPEC.zh-CN.md)) — self-contained paper output, zero-dependency Python 3 recovery script, and reference test vectors so backups remain restorable even without `paperkey6`.
 
 ## Size
 
-| Suite (v6) | Secret Key (Binary) | `paperkey6` (`raw`) | Ratio |
-|---|---:|---:|---:|
-| `cv25519` | 1,677 B | 284 B | 5.9x |
-| `mldsa65-ed25519` | 35,545 B | 628 B | 56.6x |
-| `mldsa87-ed448` | 48,995 B | 727 B | 67.4x |
-| `slhdsa128s` + `mlkem768-x25519` | 65,560 B | 628 B | 104.4x |
+Passphrase-encrypted OpenPGP v6 keys (1 primary + 3 subkeys, 1 User ID); data lines compare ASCII Armor (64-char Base64) vs `paperkey6` (16-byte Base16 + RS):
+
+| Suite (v6) | Secret Key (Binary) | `paperkey6` (`raw`) | Data Lines (Armor → `paperkey6`) | Ratio |
+|---|---:|---:|---:|---:|
+| `cv25519` | 1,663 B | 468 B | 35 → 30 | 3.6x |
+| `ed25519` + `mlkem768-x25519` | 2,912 B | 532 B | 61 → 34 | 5.5x |
+| `mldsa65-ed25519` | 32,035 B | 628 B | 668 → 40 | 51.0x |
+| `mldsa87-ed448` | 44,119 B | 727 B | 920 → 46 | 60.7x |
+| `slhdsa128s` + `mlkem768-x25519` | 57,563 B | 628 B | 1,200 → 40 | 91.7x |
 
 ## Install
 
@@ -24,6 +27,8 @@ cargo install --path .
 ```
 
 ## Usage
+
+Independent of any specific OpenPGP implementation; interoperability is tested with `sq`, `rsop`, and `gosop`. Piping examples below use `sq`.
 
 ### Extract
 
