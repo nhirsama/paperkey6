@@ -3,8 +3,7 @@ mod common;
 use common::{make_aead_secret_tail, make_cfb_secret_tail, make_v6_pub_body};
 use paperkey6::error::Error;
 use paperkey6::format::{
-    Backup, BackupFormat, Base16Meta, decode_auto, decode_base16_to_raw,
-    decode_base16_to_raw_with_report,
+    BackupFormat, Base16Meta, decode_auto, decode_base16_to_raw, decode_base16_to_raw_with_report,
 };
 use paperkey6::openpgp::{
     ExtractOptions, TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY,
@@ -274,18 +273,13 @@ fn randomized_mode2_unnumbered_restore_and_physical_line_error_localization() {
         let (backup, _) = extract_from_tsk(&tsk, &opts).unwrap();
         let raw = backup.encode_raw().unwrap();
 
-        // Partition raw into random chunk widths (1..=32 bytes) and emit Mode 2 lines with
+        // Keep the 16-byte codeword boundaries and emit unnumbered lines with
         // random comments, blank lines, transparent noise, mixed case, and mixed CRLF/LF.
         let mut lines: Vec<String> = Vec::new();
         let mut data_line_indices: Vec<usize> = Vec::new();
         rng.push_random_comments_and_blanks(&mut lines, 4);
 
-        let mut pos = 0usize;
-        while pos < raw.len() {
-            let width = (1 + rng.gen_range(32)).min(raw.len() - pos);
-            let chunk = &raw[pos..pos + width];
-            pos += width;
-
+        for chunk in raw.chunks(16) {
             let mut hex_with_rs: String = chunk.iter().map(|b| format!("{b:02X}")).collect();
             let [p0, p1, p2] = rs3_parity(chunk);
             hex_with_rs.push_str(&format!("{p0:02X}{p1:02X}{p2:02X}"));
@@ -399,6 +393,7 @@ fn randomized_mode1_numbered_wrapped_restore_and_labeled_error() {
 
         rng.push_random_comments_and_blanks(&mut lines, 3);
         let mut record_first_phys_idx: Vec<(usize, usize)> = Vec::new();
+        let width = numbered_records.len().to_string().len().max(2);
         for (seq, hex_only) in &numbered_records {
             record_first_phys_idx.push((*seq, lines.len()));
             let parts = 1 + rng.gen_range(3); // split into 1..=3 physical lines
@@ -406,7 +401,7 @@ fn randomized_mode1_numbered_wrapped_restore_and_labeled_error() {
             let pre_colon = rng.random_transparent_noise(1);
             if parts == 1 || hex_only.len() < 6 {
                 lines.push(format!(
-                    "{pre_seq}{seq}{pre_colon}:{}",
+                    "{pre_seq}{seq:0width$}{pre_colon}:{}",
                     rng.mess_up_hex(hex_only)
                 ));
             } else {
@@ -427,7 +422,7 @@ fn randomized_mode1_numbered_wrapped_restore_and_labeled_error() {
                     pos += take;
                     if p == 0 {
                         lines.push(format!(
-                            "{pre_seq}{seq}{pre_colon}:{}",
+                            "{pre_seq}{seq:0width$}{pre_colon}:{}",
                             rng.mess_up_hex(slice)
                         ));
                     } else {
@@ -469,20 +464,20 @@ fn randomized_mode1_numbered_wrapped_restore_and_labeled_error() {
             healed_raw.as_slice(),
             backup.encode_raw().unwrap().as_slice()
         );
-        assert_eq!(rep.byte_corrected_lines, vec![format!("{target_seq:02}")]);
+        assert_eq!(
+            rep.byte_corrected_lines,
+            vec![format!("{target_seq:0width$}")]
+        );
 
         // 2. Tamper 2 distinct bytes in a random numbered record -> error must report LABELED seq.
-        let mut tampered_lines = lines.clone();
-        let (p2, b2) = tampered_lines[first_idx].split_once(':').unwrap();
-        let hex_in_first = b2.chars().filter(|c| c.is_ascii_hexdigit()).count();
-        if hex_in_first >= 4 {
-            tampered_lines[first_idx] = format!("{p2}:{}", flip_two_distinct_bytes(b2));
-        } else {
-            // Continuation line holds the rest of the record; flip 1 char on first + 1 on next.
-            tampered_lines[first_idx] = format!("{p2}:{}", flip_one_hex_char(&mut rng, b2));
-            tampered_lines[first_idx + 1] =
-                flip_one_hex_char(&mut rng, &tampered_lines[first_idx + 1]);
-        }
+        // A wrap can split one byte. Pick digits 0 and 2 across the entire
+        // logical record, never two random digits on adjacent physical lines.
+        let mut tampered_lines = lines;
+        let end = (first_idx + 3).min(tampered_lines.len());
+        let joined = tampered_lines[first_idx..end].join("\n");
+        let (label, body) = joined.split_once(':').unwrap();
+        let changed = format!("{label}:{}", flip_two_distinct_bytes(body));
+        tampered_lines.splice(first_idx..end, [changed]);
         let tampered_text = join_with_random_endings(&mut rng, &tampered_lines);
         let err = decode_base16_to_raw(&tampered_text).unwrap_err();
         assert!(
@@ -550,6 +545,14 @@ fn randomized_2d_rs_parity_erasure_and_typo_recovery() {
         // - Lost rows are either completely omitted OR mangled with 2-byte errors
         // - Surviving rows randomly get 1-byte typos OR 1..=3 `??` byte erasures!
         let mut out_lines: Vec<String> = Vec::new();
+        out_lines.push(
+            canonical
+                .lines()
+                .find(|l| l.starts_with("# Keys:"))
+                .unwrap()
+                .to_owned(),
+        );
+        let width = data_lines.to_string().len().max(2);
         for &(seq, ref hex) in &data_recs {
             if lost_data.contains(&seq) {
                 if rng.gen_bool(1, 2) {
@@ -557,7 +560,7 @@ fn randomized_2d_rs_parity_erasure_and_typo_recovery() {
                     continue;
                 } else {
                     // Present on page, but severely mangled (2-byte error).
-                    out_lines.push(format!("{seq:02}: {}", flip_two_distinct_bytes(hex)));
+                    out_lines.push(format!("{seq:0width$}: {}", flip_two_distinct_bytes(hex)));
                 }
             } else {
                 let mut mutated = hex.clone();
@@ -582,7 +585,7 @@ fn randomized_2d_rs_parity_erasure_and_typo_recovery() {
                         }
                     }
                 }
-                out_lines.push(format!("{seq:02}: {}", rng.mess_up_hex(&mutated)));
+                out_lines.push(format!("{seq:0width$}: {}", rng.mess_up_hex(&mutated)));
             }
         }
         for &(pseq, ref hex) in &parity_recs {
@@ -652,15 +655,15 @@ fn randomized_mode3_pure_hex_arbitrary_wraps_and_sha256_integrity() {
             "seed=0x{seed:016X} trial={trial}: Mode 3 restored TSK mismatch"
         );
 
-        // Flip 1 hex char in the raw stream -> must fail via ChecksumMismatch or InvalidFormat (if magic hit).
+        // A changed length can be rejected before the raw checksum is checked.
         let tampered_hex = flip_one_hex_char(&mut rng, &full_hex);
-        let raw_bad = decode_base16_to_raw(&tampered_hex).unwrap();
-        let err = Backup::decode_raw(&raw_bad).unwrap_err();
+        let err = decode_auto(tampered_hex.as_bytes()).unwrap_err();
         assert!(
             matches!(
                 err,
                 Error::ChecksumMismatch { .. } | Error::InvalidFormat(_)
-            ),
+            ) || (tampered_hex[12..16] != full_hex[12..16]
+                && matches!(err, Error::Base16LineError { .. })),
             "seed=0x{seed:016X} trial={trial}: unexpected Mode 3 tamper error: {err}"
         );
     }

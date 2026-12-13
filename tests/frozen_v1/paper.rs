@@ -31,14 +31,14 @@ fn inspect(text: &str) -> String {
 #[test]
 fn spec_vector_every_subset_clean_and_with_the_documented_typos() {
     fn vector(spec: &str) -> &str {
-        let start = spec.find("01: 504B 3601 0100").unwrap();
+        let start = spec.find("01: 504B 3601 0100 003C").unwrap();
         spec[start..].split_once("```").unwrap().0
     }
     let en = vector(include_str!("../../SPEC.md"));
     assert_eq!(rows(en), rows(vector(include_str!("../../SPEC.zh-CN.md"))));
     assert_eq!(
         sha256(&raw(en)),
-        "243f2f8456d0bf764a72d78e2a2e07787b41ac589efc619f30ff3d807e57d7d1"
+        "540054b3db25920576bd1cf0fce8863cc006f5f67ab41655d440b2c5cdd79255"
     );
     let mut lines = rows(en);
     assert_eq!(lines.len(), 6);
@@ -48,7 +48,10 @@ fn spec_vector_every_subset_clean_and_with_the_documented_typos() {
             lines[2].1.replace_range(..6, "??????");
         }
         for lost in 0u32..64 {
-            let text = omit(&lines, lost);
+            let text = format!(
+                "# Keys: 1 primary, 0 subkeys | 60 octets | 01..04 (+P01..P02)\n{}",
+                omit(&lines, lost)
+            );
             if lost.count_ones() <= 2 {
                 let report = inspect(&text);
                 let compact: String = report.split_whitespace().collect();
@@ -95,6 +98,137 @@ fn hand_transcriptions_with_and_without_line_codes() {
         flip(&mut bad, last, 1);
         assert!(reject(&["restore", "-p", &f.cert()], bad.as_bytes()).contains("checksum"));
     }
+}
+
+#[test]
+fn transcription_boundaries_do_not_depend_on_line_breaks() {
+    for &f in FIXTURES {
+        let paper = f.paper();
+        let lines = rows(&paper);
+        let n = lines.len() - 4;
+        for numbered in [false, true] {
+            for mode in ["none", "all", "some"] {
+                let mut text = String::new();
+                for (i, (label, body)) in lines[..n].iter().enumerate() {
+                    if numbered {
+                        text.push_str(label);
+                        text.push(':');
+                    }
+                    let (data, suffix) = body.split_at(body.len() - 6);
+                    if mode == "some" && (i == 1 || i == n - 1) {
+                        text.push('?');
+                        text.push_str(&data[1..]);
+                        text.push('*');
+                        text.push_str(suffix);
+                    } else {
+                        text.push_str(data);
+                        if mode == "all" {
+                            text.push_str(suffix);
+                        }
+                    }
+                }
+                let wrapped = text
+                    .as_bytes()
+                    .chunks(11)
+                    .map(|chunk| std::str::from_utf8(chunk).unwrap())
+                    .collect::<Vec<_>>()
+                    .join("\u{200b}\r\n");
+                f.restore(wrapped.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn unnumbered_header_damage_and_partial_suffix_diagnostics() {
+    let paper = PRIMARY.paper();
+    let lines = rows(&paper);
+    let protected: String = lines[..9].iter().map(|(_, body)| body.as_str()).collect();
+    let mut damaged = protected.clone();
+    damaged.replace_range(12..16, "????");
+    PRIMARY.restore(damaged.as_bytes());
+
+    let mut broken_magic = protected;
+    flip(&mut broken_magic, 0, 1);
+    flip(&mut broken_magic, 1, 1);
+    let msg = reject(&["inspect"], format!("# note\n\n{broken_magic}").as_bytes());
+    assert!(
+        msg.contains("line 3") && msg.contains("Reed-Solomon"),
+        "{msg}"
+    );
+
+    // Copy just the first suffix, initially without the required marker.
+    let mut partial = lines[0].1.clone();
+    for (_, body) in &lines[1..9] {
+        partial.push_str(&body[..body.len() - 6]);
+    }
+    let msg = reject(&["inspect"], partial.as_bytes());
+    assert!(msg.contains('*'), "{msg}");
+    partial.insert(32, '*');
+    assert!(inspect(&partial).contains("partial per-line RS"));
+    PRIMARY.restore(partial.as_bytes());
+}
+
+#[test]
+fn reject_ambiguous_transcriptions_and_accept_the_requested_additions() {
+    let paper = PRIMARY.paper();
+    let lines = rows(&paper);
+    let mut data = lines[..9].to_vec();
+    for (_, body) in &mut data {
+        body.truncate(body.len() - 6);
+    }
+    data[1].1.replace_range(..1, "?");
+    let msg = reject(&["inspect"], render(&data).as_bytes());
+    assert!(msg.contains("line 2") && msg.contains('*'), "{msg}");
+    data[1].1.push_str(&lines[1].1[32..]);
+    let msg = reject(&["inspect"], render(&data).as_bytes());
+    assert!(msg.contains('*'), "{msg}");
+    data[1].1.insert(32, '*');
+    PRIMARY.restore(render(&data).as_bytes());
+
+    let text = render(&lines);
+    for invalid in [
+        text.replacen("02:", "2:", 1),
+        text.replacen("02:", "002:", 1),
+        text.replacen("02:", "", 1),
+        text.replacen("02:", "01:", 1),
+        text.replacen("02:", "04:", 1),
+        text.replacen("09:", "10:", 1),
+        text.replacen("P02:", "P01:", 1),
+        text.replacen("P02:", "P2:", 1),
+        text.replacen("P02:", "", 1),
+    ] {
+        reject(&["inspect"], invalid.as_bytes());
+    }
+    let unknown = omit(&lines, 1 | (1 << 8));
+    let msg = reject(&["inspect"], unknown.as_bytes());
+    assert!(msg.contains("# Keys:"), "{msg}");
+    let range = paper.lines().find(|l| l.starts_with("# Keys:")).unwrap();
+    PRIMARY.restore(format!("{range}\n{unknown}").as_bytes());
+    // A comment cannot override the surviving header, even when the tail is missing.
+    let stale = "# Keys: 1 primary, 0 subkeys | 60 octets | 01..04 (+P01..P02)";
+    PRIMARY.restore(format!("{stale}\n{}", omit(&lines, 1 << 8)).as_bytes());
+}
+
+#[test]
+fn parity_needs_known_positions_even_with_a_declared_length() {
+    let paper = CV.paper();
+    let mut lines = rows(&paper);
+    for (_, body) in &mut lines {
+        body.truncate(body.len() - 6);
+    }
+    let mut numbered = lines.clone();
+    numbered.remove(10);
+    let text = render(&numbered);
+    assert!(inspect(&text).contains("no per-line RS + 4 usable parity"));
+    CV.restore(text.as_bytes());
+    let mut unnumbered: String = numbered[..29]
+        .iter()
+        .map(|(_, body)| body.as_str())
+        .collect();
+    unnumbered.push_str(&render(&numbered[29..]));
+    let msg = reject(&["inspect"], unnumbered.as_bytes());
+    assert!(msg.contains("line numbers"), "{msg}");
 }
 
 #[test]
@@ -219,7 +353,7 @@ fn known_nibble_conflict_and_miscorrection_need_independent_parity() {
 }
 
 #[test]
-fn stale_parity_with_a_valid_suffix_is_not_spare_redundancy() {
+fn conflicting_parity_is_rejected_in_either_order() {
     let paper = CV.paper();
     let mut lines = rows(&paper);
     // Copy P02 over P01 but leave the label. Try both orders, including a lost header.
@@ -229,10 +363,11 @@ fn stale_parity_with_a_valid_suffix_is_not_spare_redundancy() {
         for _ in 0..2 {
             lines[30..].reverse();
             let text = render(&lines[usize::from(missing_header)..]);
-            CV.restore(text.as_bytes());
-            let report = inspect(&text);
-            assert!(report.contains("mismatched: P01"), "{report}");
-            assert!(!report.contains("survives any 2"));
+            let message = reject(&["inspect"], text.as_bytes());
+            if !missing_header {
+                assert!(message.contains("P01"), "{message}");
+            }
+            reject(&["restore", "-B", "-p", &CV.cert()], text.as_bytes());
         }
     }
 }
@@ -265,9 +400,10 @@ fn full_gf_block_can_restore_from_high_numbered_parity_alone() {
     // Calculated independently from the frozen data and the SPEC Cauchy matrix.
     assert_eq!(
         sha256(&parity),
-        "cd6b64462c138a2d530c6761848aed1931f5e56c46e7e824e3f4662477d575e8"
+        "75b84f04e48faa9a923b97987e7f4ee647d46c87000853394a87db4560ea654c"
     );
-    PRIMARY.restore(render(&lines[246..]).as_bytes());
+    let range = paper.lines().find(|l| l.starts_with("# Keys:")).unwrap();
+    PRIMARY.restore(format!("{range}\n{}", render(&lines[246..])).as_bytes());
     reject(&["extract", "--parity", "247"], &tsk);
 }
 
@@ -275,10 +411,11 @@ fn full_gf_block_can_restore_from_high_numbered_parity_alone() {
 #[ignore = "all 8192 subsets of the frozen primary-only paper"]
 fn every_data_and_parity_subset_of_a_real_backup() {
     let paper = PRIMARY.paper();
+    let range = paper.lines().find(|l| l.starts_with("# Keys:")).unwrap();
     let lines = rows(&paper);
     assert_eq!(lines.len(), 13);
     for lost in 0u32..1 << 13 {
-        let text = omit(&lines, lost);
+        let text = format!("{range}\n{}", omit(&lines, lost));
         let out = super::cli(&["restore", "-B", "-p", &PRIMARY.cert()], text.as_bytes());
         if lost.count_ones() <= 4 {
             assert!(

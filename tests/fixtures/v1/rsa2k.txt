@@ -5,7 +5,7 @@
 # Damaged? Use '?' for illegible hex (up to 3 octets/line) or omit lost lines.
 
 # Header (16 octets)
-001: 504B 3601 0103 0000 CC98 0BE8 0679 3F3E  A44D0E
+001: 504B 3601 0103 0B74 F9B2 4CFF 858C A760  EC1F94
 
 # Primary Fingerprint (32 octets)
 002: EED5 8050 01E7 18E3 A88D C5BD 5A95 5732  D978A0
@@ -244,17 +244,17 @@
 184: 4B69 32B7                                106DDA
 
 # Cross-line RS Parity (recovers any 4 lost lines)
-P01: F8C7 403E DE82 514A 4AEC 26C9 B4A8 73B0  5971B8
-P02: 2F62 7754 FBCA 2240 04A0 95B5 8D92 47A6  7EDAE3
-P03: 55B8 3998 A9BA 212D BE77 FA49 E3B8 D189  7D96C1
-P04: 7644 01F7 5D56 5142 D570 AAF9 3FC8 53EB  C11EBA
+P01: F8C7 403E DE82 F095 D966 5E6B D1F5 DCE5  534CF0
+P02: 2F62 7754 FBCA 779B 57F0 0461 FEC6 D22D  5F638A
+P03: 55B8 3998 A9BA 961A 47A9 0CC5 9D12 5360  E70FA0
+P04: 7644 01F7 5D56 0FED B30A 7C3A CF69 5E3E  A8F549
 
 # --- Format & Manual Recovery Specification ---
 # File format (big-endian; "||" = octet concatenation):
 # a)  4 octets: Magic and version (0x504B3601 = "PK6" || 0x01)
 # b)  1 octet:  Flags (bit 0 = 1 iff primary secret present; bits 1..7 = 0)
 # c)  1 octet:  Subkey count K (0..255)
-# d)  2 octets: Reserved (0x0000)
+# d)  2 octets: Total raw length in octets (0x0000 = undeclared)
 # e)  8 octets: MSB_64(SHA-256(a || b || c || d || f || g))
 # f) 32*(1+K) octets: v6 SHA-256 fingerprints (primary, then K subkeys)
 # g)  Variable: (BE16(|sec|) || sec) repeated bit_0(Flags)+K times, where sec

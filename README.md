@@ -7,6 +7,7 @@ A `paperkey`-style utility for backing up OpenPGP v6 (RFC 9580 / RFC 9980) secre
 Public keys, user IDs, and signatures are stripped, keeping only fingerprints and the original secret key material. Recombine with the matching public key certificate to restore—without ever decrypting the key.
 
 - **Format specification**: [SPEC.md](SPEC.md) ([简体中文](SPEC.zh-CN.md)) — self-contained paper output, zero-dependency Python 3 recovery script, and reference test vectors so backups remain restorable even without `paperkey6`.
+- **Design**: [DESIGN.md](DESIGN.md) ([简体中文](DESIGN.zh-CN.md)) — manual transcription shortcuts, recovery diagnostics, and design decisions.
 
 ## Size
 

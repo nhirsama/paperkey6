@@ -978,12 +978,7 @@ fn mess_up_base16_mode1(canonical: &str, seed: u64) -> String {
 fn encode_messy_base16_mode2(raw: &[u8], seed: u64) -> String {
     let mut rng = Rng::new(seed ^ 0x2222_CAFE);
     let mut out = String::from("\u{FEFF}# messy Mode 2 unnumbered + per-line RS(L+3, L)\r\n");
-    let mut pos = 0usize;
-    let mut line_idx = 0usize;
-    while pos < raw.len() {
-        let width = (1 + rng.gen_range(24)).min(raw.len() - pos);
-        let chunk = &raw[pos..pos + width];
-        pos += width;
+    for (line_idx, chunk) in raw.chunks(16).enumerate() {
         let mut hex: String = chunk.iter().map(|b| format!("{b:02X}")).collect();
         let [p0, p1, p2] = rs3_parity(chunk);
         hex.push_str(&format!("{p0:02X}{p1:02X}{p2:02X}"));
@@ -1006,7 +1001,6 @@ fn encode_messy_base16_mode2(raw: &[u8], seed: u64) -> String {
         if rng.gen_bool(1, 4) {
             out.push_str("# interleaved comment\n");
         }
-        line_idx += 1;
     }
     out
 }

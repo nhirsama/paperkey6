@@ -740,8 +740,7 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
         "stderr: {stderr_fail}"
     );
 
-    // 7. Swapped P01/P02 contents with intact data -> inspect must report 0 usable (2 mismatched),
-    //    never claiming `survives any 2 lost lines`, and deleting 1 data line must fail.
+    // 7. Swapped parity labels conflict even if all the data rows are intact.
     let b16_p2 =
         String::from_utf8(run_paperkey6(&["extract", "--parity", "2"], Some(&tsk)).stdout).unwrap();
     let p01_body = b16_p2
@@ -769,14 +768,10 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
         })
         .collect();
     let insp_swapped = run_paperkey6(&["inspect"], Some(swapped_p2.as_bytes()));
-    assert!(insp_swapped.status.success());
-    let out_swapped = String::from_utf8_lossy(&insp_swapped.stdout);
-    assert!(
-        out_swapped.contains(
-            "Redundancy:  per-line RS(L+3, L); 0 usable cross-line parity lines (2 mismatched: P01, P02)"
-        ),
-        "stdout: {out_swapped}"
-    );
+    assert!(!insp_swapped.status.success());
+    assert!(insp_swapped.stdout.is_empty());
+    let conflict = String::from_utf8_lossy(&insp_swapped.stderr);
+    assert!(conflict.contains("P01, P02"), "{conflict}");
 
     let swapped_and_lost: String = swapped_p2
         .lines()

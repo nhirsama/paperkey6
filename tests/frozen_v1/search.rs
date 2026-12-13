@@ -1,4 +1,4 @@
-//! Greedy pairwise coverage over historical papers. The outcome follows solely from
+//! Greedy pairwise coverage over reference papers. The outcome follows solely from
 //! how many data rows were lost vs. how many independent parity rows survived.
 use super::{FIXTURES, cli, paper::flip, rows, sha256};
 use std::collections::BTreeSet;
@@ -7,7 +7,7 @@ use std::fmt::Write;
 // Domains in the same order as the destructuring in transcribe(). Parity is a
 // nonempty four-bit mask, so every non-contiguous subset is tested as well.
 const LEVELS: [usize; 8] = [
-    FIXTURES.len(), // historical paper
+    FIXTURES.len(), // reference paper
     15,             // usable parity mask minus one
     3,              // one spare, exactly enough, one short
     5,              // missing row placement
@@ -68,6 +68,13 @@ fn transcribe(case: Case) -> (String, bool) {
     if style == 2 {
         out.push_str("\u{feff}# Date: 2041 | Passphrase hint: 旧版\r\n\r\n");
     }
+    // The printed range supplies N even if the header and final row are both lost.
+    writeln!(
+        out,
+        "{}",
+        paper.lines().find(|l| l.starts_with("# Keys:")).unwrap()
+    )
+    .unwrap();
     for (i, (label, mut hex)) in lines.into_iter().enumerate() {
         let len = hex.len() / 2;
         if let Some(j) = lost.iter().position(|&idx| idx == i) {

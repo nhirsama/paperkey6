@@ -1,4 +1,4 @@
-//! Compatibility tests for backups printed by ae66ef5. No paperkey6 library calls.
+//! Fixed PK6 v1 conformance vectors (SPEC §§1–3). No paperkey6 library calls.
 //! See tests/fixtures/v1/README.md for the independent sq and selection oracles.
 mod paper;
 mod search;
@@ -156,10 +156,16 @@ impl Fixture {
 }
 
 #[test]
-fn old_paper_raw_and_new_exports_match_the_original_keys() {
+fn canonical_paper_and_raw_exports_match_the_original_keys() {
     for &f in FIXTURES {
         let paper = f.paper();
         let binary = raw(&paper);
+        assert_eq!(
+            binary[6..8],
+            (binary.len() as u16).to_be_bytes(),
+            "{}",
+            f.name
+        );
         let tsk = f.restore(paper.as_bytes());
         f.restore(&binary);
         let mut args = vec!["extract"];
@@ -190,6 +196,7 @@ fn old_paper_raw_and_new_exports_match_the_original_keys() {
                 "paperkey6 restore",
                 "--pubring",
                 "--secrets",
+                "Total raw length",
                 "SHA-256",
                 "0x11D",
             ] {
@@ -312,7 +319,8 @@ fn invalid_raw_is_rejected_even_with_a_valid_checksum() {
         (3, &[0][..], "magic"),
         (4, &[0, 0], "secret"),
         (4, &[0x81], "reserved"),
-        (6, &[1], "reserved"),
+        (6, &467u16.to_be_bytes(), "length"),
+        (6, &469u16.to_be_bytes(), "length"),
         (48, &original[16..48], "duplicate"),
         (80, &original[48..80], "duplicate"),
         (144, &[0, 0], "zero-length"),
@@ -323,9 +331,16 @@ fn invalid_raw_is_rejected_even_with_a_valid_checksum() {
         data[offset..offset + replacement.len()].copy_from_slice(replacement);
         check(data, reason);
     }
-    check(original[..original.len() - 1].to_vec(), "truncated");
-    check([original.as_slice(), &[0]].concat(), "trailing");
-    check(original[..48].to_vec(), "short");
+    // Keep the outer length valid so each case reaches its own structural check.
+    for (mut data, reason) in [
+        (original[..original.len() - 1].to_vec(), "truncated"),
+        ([original.as_slice(), &[0]].concat(), "trailing"),
+        (original[..48].to_vec(), "short"),
+    ] {
+        let len = u16::try_from(data.len()).unwrap();
+        data[6..8].copy_from_slice(&len.to_be_bytes());
+        check(data, reason);
+    }
 }
 
 struct Scratch(PathBuf);
@@ -419,7 +434,7 @@ fn later_public_certificate_matches_by_fingerprint_not_position() {
 }
 
 #[test]
-fn both_published_manual_recovery_scripts_reproduce_the_sq_digests() {
+fn both_spec_manual_recovery_scripts_reproduce_the_sq_digests() {
     fn script(spec: &str) -> &str {
         spec.split_once("```python\n")
             .unwrap()

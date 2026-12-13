@@ -314,61 +314,53 @@ fn format_recovery_summary(report: &RecoveryReport) -> String {
 fn format_redundancy_summary(format: BackupFormat, report: &RecoveryReport) -> String {
     match format {
         BackupFormat::Raw => "none (raw binary; 64-bit SHA-256 checksum only)".into(),
-        BackupFormat::Base16 if !report.has_per_line_rs => {
-            "none (pure hex; 64-bit SHA-256 checksum only)".into()
-        }
         BackupFormat::Base16 => {
             let usable = report.usable_parity_lines.len();
             let damaged = report.damaged_parity_lines.len();
-            let mismatched = report.mismatched_parity_lines.len();
-            if usable == 0 && damaged == 0 && mismatched == 0 {
-                return "per-line RS(L+3, L) (1B auto / 3B '?' per line); no cross-line parity"
-                    .into();
+            let local = if report.partial_per_line_rs {
+                "partial per-line RS(L+3, L)"
+            } else if report.has_per_line_rs {
+                "per-line RS(L+3, L)"
+            } else {
+                "no per-line RS"
+            };
+            if usable == 0 && damaged == 0 {
+                return if !report.has_per_line_rs {
+                    "none (pure hex; 64-bit SHA-256 checksum only)".into()
+                } else {
+                    format!("{local} (1B auto / 3B '?' per line); no cross-line parity")
+                };
             }
 
-            let mut bad_notes: Vec<String> = Vec::new();
-            if damaged > 0 {
-                bad_notes.push(format!(
+            let bad_suffix = if damaged > 0 {
+                let note = format!(
                     "{damaged} damaged: {}",
                     format_parity_index_list(&report.damaged_parity_lines)
-                ));
-            }
-            if mismatched > 0 {
-                bad_notes.push(format!(
-                    "{mismatched} mismatched: {}",
-                    format_parity_index_list(&report.mismatched_parity_lines)
-                ));
-            }
-
-            if usable == 0 {
-                return format!(
-                    "per-line RS(L+3, L); 0 usable cross-line parity lines ({})",
-                    bad_notes.join("; ")
                 );
-            }
+                if usable == 0 {
+                    return format!("{local}; 0 usable cross-line parity lines ({note})");
+                }
+                format!("; {note}")
+            } else {
+                String::new()
+            };
 
             let usable_list = format_parity_index_list(&report.usable_parity_lines);
             let used = report.parity_recovered_lines.len();
             let spare = usable.saturating_sub(used);
             let line_word = if usable == 1 { "line" } else { "lines" };
-            let bad_suffix = if bad_notes.is_empty() {
-                String::new()
-            } else {
-                format!("; {}", bad_notes.join("; "))
-            };
-
             if used == 0 {
-                let kind = if bad_notes.is_empty() {
+                let kind = if damaged == 0 {
                     "cross-line parity"
                 } else {
                     "usable parity"
                 };
                 format!(
-                    "per-line RS(L+3, L) + {usable} {kind} {line_word} ({usable_list}{bad_suffix}; survives any {usable} lost {line_word})"
+                    "{local} + {usable} {kind} {line_word} ({usable_list}{bad_suffix}; survives any {usable} lost {line_word})"
                 )
             } else {
                 format!(
-                    "per-line RS(L+3, L) + {usable} usable parity {line_word} ({usable_list}{bad_suffix}; {used} used, {spare} spare remaining)"
+                    "{local} + {usable} usable parity {line_word} ({usable_list}{bad_suffix}; {used} used, {spare} spare remaining)"
                 )
             }
         }

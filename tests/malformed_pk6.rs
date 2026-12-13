@@ -73,7 +73,7 @@ fn raw_detects_single_bit_flip_anywhere() {
 }
 
 #[test]
-fn raw_rejects_reserved_bits_and_reserved_header_bytes() {
+fn raw_rejects_reserved_flag_bits() {
     // Reserved flag bit set (0x02).
     let mut bad_flags = sample_backup().encode_raw().unwrap();
     bad_flags[4] |= 0x02;
@@ -82,15 +82,116 @@ fn raw_rejects_reserved_bits_and_reserved_header_bytes() {
         Backup::decode_raw(&bad_flags),
         Err(Error::InvalidFormat(_))
     ));
+}
 
-    // Non-zero reserved bytes raw[6..8].
-    let mut bad_res = sample_backup().encode_raw().unwrap();
-    bad_res[7] = 0x01;
-    resign_raw_checksum(&mut bad_res);
-    assert!(matches!(
-        Backup::decode_raw(&bad_res),
-        Err(Error::InvalidFormat(_))
-    ));
+#[test]
+fn raw_total_length_boundaries_and_undeclared_length() {
+    for len in [51usize, 64, 255, 256, 65535, 65536, 65537, 65585] {
+        let backup = Backup {
+            primary_fpr: [0x22; 32],
+            primary_secret: Some(Zeroizing::new(vec![0x77; len - 50])),
+            subkeys: vec![],
+        };
+        let raw = backup.encode_raw().unwrap();
+        assert_eq!(raw.len(), len);
+        let expected = if len <= 65535 { len as u16 } else { 0 };
+        assert_eq!(raw[6..8], expected.to_be_bytes());
+        assert_eq!(Backup::decode_raw(&raw).unwrap().encode_raw().unwrap(), raw);
+
+        let mut undeclared = raw.clone();
+        undeclared[6..8].fill(0);
+        if expected != 0 {
+            assert!(matches!(
+                Backup::decode_raw(&undeclared),
+                Err(Error::ChecksumMismatch { .. })
+            ));
+        }
+        resign_raw_checksum(&mut undeclared);
+        assert_eq!(
+            Backup::decode_raw(&undeclared)
+                .unwrap()
+                .encode_raw()
+                .unwrap(),
+            raw
+        );
+        for wrong in [1u16, 50, 65534] {
+            let mut bad = raw.clone();
+            bad[6..8].copy_from_slice(&wrong.to_be_bytes());
+            resign_raw_checksum(&mut bad);
+            let err = Backup::decode_raw(&bad).unwrap_err();
+            assert!(err.to_string().contains("length mismatch"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn base16_label_width_follows_total_data_rows() {
+    for (len, first, last) in [
+        (99 * 16, "01:", "99:"),
+        (99 * 16 + 1, "001:", "100:"),
+        (65536, "0001:", "4096:"),
+    ] {
+        let backup = Backup {
+            primary_fpr: [0xab; 32],
+            primary_secret: Some(Zeroizing::new(vec![0xcd; len - 50])),
+            subkeys: vec![],
+        };
+        let paper = backup.encode_base16(None).unwrap();
+        let raw = backup.encode_raw().unwrap();
+        let mut lines = paper
+            .lines()
+            .filter(|line| line.starts_with(|ch: char| ch.is_ascii_digit()));
+        assert!(lines.next().unwrap().starts_with(first));
+        assert!(lines.next_back().unwrap().starts_with(last));
+        assert_eq!(decode_base16_to_raw(&paper).unwrap(), raw);
+    }
+}
+
+#[test]
+fn reconstructed_final_row_checks_padding_and_preserves_data_zeros() {
+    use paperkey6::rs::rs_encode_parity_row;
+    let backup = Backup {
+        primary_fpr: [0xab; 32],
+        primary_secret: Some(Zeroizing::new(vec![0; 10])),
+        subkeys: vec![],
+    };
+    let mut raw = backup.encode_raw().unwrap();
+    assert_eq!(raw.len(), 60);
+    for declared in [60u16, 0] {
+        raw[6..8].copy_from_slice(&declared.to_be_bytes());
+        resign_raw_checksum(&mut raw);
+        let mut rows = [[0; 16]; 4];
+        for (row, chunk) in rows.iter_mut().zip(raw.chunks(16)) {
+            row[..chunk.len()].copy_from_slice(chunk);
+        }
+        let hex = |data: &[u8]| data.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        let prefix = format!(
+            "01:{}\n02:{}\n03:{}\n",
+            hex(&rows[0]),
+            hex(&rows[1]),
+            hex(&rows[2])
+        );
+        // The printed range is necessary for the undeclared case: row 04
+        // contains the first (and only) secret length prefix.
+        let range = "# Keys: 1 primary, 0 subkeys | 60 octets | 01..04 (+P01..P01)\n";
+        let hint = if declared == 0 { range } else { "" };
+        let paper = |rows: &[[u8; 16]]| {
+            format!("{hint}{prefix}P01:{}", hex(&rs_encode_parity_row(rows, 0)))
+        };
+        assert_eq!(decode_base16_to_raw(&paper(&rows)).unwrap(), raw);
+        let padded = format!(
+            "{prefix}04:{}\nP01:{}",
+            hex(&rows[3]),
+            hex(&rs_encode_parity_row(&rows, 0))
+        );
+        assert!(
+            decode_base16_to_raw(&padded).is_err(),
+            "supplied data must not be trimmed"
+        );
+        rows[3][12] = 1;
+        let err = decode_base16_to_raw(&paper(&rows)).unwrap_err();
+        assert!(err.to_string().contains("padding"), "{err}");
+    }
 }
 
 #[test]
@@ -100,6 +201,7 @@ fn raw_rejects_empty_duplicate_truncated_and_trailing_payloads() {
     empty[0..4].copy_from_slice(&MAGIC_V1);
     empty[4] = 0;
     empty[5] = 0;
+    empty[6..8].copy_from_slice(&51u16.to_be_bytes());
     resign_raw_checksum(&mut empty);
     assert!(matches!(
         Backup::decode_raw(&empty),
@@ -142,6 +244,8 @@ fn raw_rejects_empty_duplicate_truncated_and_trailing_payloads() {
     // Truncated secret blob (valid checksum over truncated bytes).
     let mut truncated = sample_backup().encode_raw().unwrap();
     truncated.pop();
+    let len = truncated.len() as u16;
+    truncated[6..8].copy_from_slice(&len.to_be_bytes());
     resign_raw_checksum(&mut truncated);
     assert!(matches!(
         Backup::decode_raw(&truncated),
@@ -151,6 +255,8 @@ fn raw_rejects_empty_duplicate_truncated_and_trailing_payloads() {
     // Extra trailing byte after last secret blob (valid checksum).
     let mut trailing = sample_backup().encode_raw().unwrap();
     trailing.push(0x00);
+    let len = trailing.len() as u16;
+    trailing[6..8].copy_from_slice(&len.to_be_bytes());
     resign_raw_checksum(&mut trailing);
     assert!(matches!(
         Backup::decode_raw(&trailing),
@@ -396,7 +502,7 @@ fn base16_accepts_lowercase_crlf_bom_and_arbitrary_spacing() {
             chunk.iter().map(|b| format!("{b:02x}")).collect::<String>()
         };
         let [p0, p1, p2] = rs3_parity(chunk);
-        custom.push_str(&format!("{seq}: {hex} {p0:02x}{p1:02x}{p2:02x}\r\n"));
+        custom.push_str(&format!("{seq:02}: {hex} {p0:02x}{p1:02x}{p2:02x}\r\n"));
     }
 
     let (decoded, fmt) = decode_auto(custom.as_bytes()).unwrap();
@@ -613,7 +719,7 @@ fn base16_mode1_supports_wrapped_continuation_lines() {
 }
 
 #[test]
-fn base16_mode3_pure_hex_arbitrary_line_breaks_compatibility() {
+fn base16_pure_hex_ignores_arbitrary_line_breaks() {
     let backup = sample_backup();
     let raw = backup.encode_raw().unwrap();
     let full_hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -850,10 +956,11 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
     };
     let b16 = backup.encode_base16(Some(&meta)).unwrap();
 
-    // Case 1: Delete 01, 02, 03, 04, 05, AND 30 (6 lines lost; header 01 is missing and max seen
+    // Case 1: Without the printed range, delete 01, 02, 03, 04, 05, AND 30 (6 lines lost; header 01 is missing and max seen
     // line 29 is full 16 bytes -> cannot prove whether trailing lines after 29 are missing).
     let drop_1_to_5_and_30: String = b16
         .lines()
+        .filter(|l| !l.starts_with('#'))
         .filter(|l| {
             !l.starts_with("01:")
                 && !l.starts_with("02:")
@@ -877,7 +984,7 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
         "msg1: {msg1}"
     );
 
-    // Case 2: Delete 02, 03, 05, 06, 07, AND 30 (line 01 header + line 04 length field intact ->
+    // Case 2: Delete 02..06 AND 30 (the header alone gives the exact length ->
     // exact total 30 lines is inferred, explicitly reporting missing line 30 and exact gap = 2).
     let drop_with_header_intact: String = b16
         .lines()
@@ -886,7 +993,7 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
                 && !l.starts_with("03:")
                 && !l.starts_with("05:")
                 && !l.starts_with("06:")
-                && !l.starts_with("07:")
+                && !l.starts_with("04:")
                 && !l.starts_with("30:")
         })
         .map(|l| format!("{l}\n"))
@@ -894,7 +1001,7 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
     let err2 = decode_base16_to_raw(&drop_with_header_intact).unwrap_err();
     let msg2 = err2.to_string();
     assert!(
-        msg2.contains("6 data line(s) damaged/missing (02, 03, 05, 06, 07, 30)"),
+        msg2.contains("6 data line(s) damaged/missing (02, 03, 04, 05, 06, 30)"),
         "msg2: {msg2}"
     );
     assert!(msg2.contains("line 30: missing"), "msg2: {msg2}");
@@ -929,57 +1036,50 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
             }
         })
         .collect();
-    let (decoded_raw, report) = decode_base16_to_raw_with_report(&swapped_p1_p2).unwrap();
-    assert_eq!(decoded_raw.as_slice(), raw.as_slice());
-    assert_eq!(report.usable_parity_lines, vec![3, 4]);
-    assert_eq!(report.mismatched_parity_lines, vec![1, 2]);
-    assert!(report.damaged_parity_lines.is_empty());
+    let msg = decode_base16_to_raw(&swapped_p1_p2)
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("P01, P02"), "{msg}");
 
-    // Case 4: Swapped P01/P02 (both mismatched, valid per-line RS) + intact P03/P04 + 2 missing
-    // data lines (01 and 04) -> bounded subset search skips bad P01/P02 and recovers via P03/P04!
-    let swapped_and_missing2: String = swapped_p1_p2
+    // Extra valid rows must not mask the swapped labels.
+    let missing = swapped_p1_p2
         .lines()
         .filter(|l| !l.starts_with("01:") && !l.starts_with("04:"))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    let (rec2, rep2) = decode_base16_to_raw_with_report(&swapped_and_missing2).unwrap();
-    assert_eq!(rec2.as_slice(), raw.as_slice());
-    assert_eq!(rep2.parity_recovered_lines, vec![1, 4]);
-    assert_eq!(rep2.usable_parity_lines, vec![3, 4]);
-    assert_eq!(rep2.mismatched_parity_lines, vec![1, 2]);
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(decode_base16_to_raw(&missing).is_err());
+    let fixed = missing
+        .lines()
+        .filter(|l| !l.starts_with("P01:") && !l.starts_with("P02:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (recovered, report) = decode_base16_to_raw_with_report(&fixed).unwrap();
+    assert_eq!(recovered, raw);
+    assert_eq!(report.parity_recovered_lines, vec![1, 4]);
+    assert_eq!(report.usable_parity_lines, vec![3, 4]);
 }
 
 #[test]
-fn base16_spec_vector_mismatched_p01_recovers_via_p02_and_reports_parity_repairs() {
-    // Official 60-byte SPEC test vector with P01 mistakenly copied from P02 (passing per-line RS),
-    // while P02 is intact and data line 01 is missing -> must recover via P02 regardless of order!
-    let mislabeled_p01_missing_01 = "\
-02: 0001 0203 0405 0607 0809 0A0B 0C0D 0E0F  B16DDC
-03: 1011 1213 1415 1617 1819 1A1B 1C1D 1E1F  5E055B
-04: 000A 00A1 A2A3 A4A5 A6A7 A8A9            8AB293
-P01: E6CA 6B4D F8FB A7DA 5D26 C714 FCF1 702F  BEBF8F
-P02: E6CA 6B4D F8FB A7DA 5D26 C714 FCF1 702F  BEBF8F
-";
-    let (raw, rep) = decode_base16_to_raw_with_report(mislabeled_p01_missing_01).unwrap();
-    assert_eq!(raw.len(), 60);
-    assert_eq!(rep.parity_recovered_lines, vec![1]);
-    assert_eq!(rep.usable_parity_lines, vec![2]);
-    assert_eq!(rep.mismatched_parity_lines, vec![1]);
+fn base16_spec_vector_rejects_mislabeled_parity_and_repairs_erasures() {
+    let spec = include_str!("../SPEC.md");
+    let start = spec.find("01: 504B 3601 0100 003C").unwrap();
+    let vector = spec[start..].split_once("```").unwrap().0;
+    let lines: Vec<_> = vector.lines().collect();
+    let p02 = lines[5];
+    let missing = format!(
+        "{}\n{}\n{}",
+        lines[1..4].join("\n"),
+        p02.replace("P02:", "P01:"),
+        p02
+    );
+    assert!(decode_base16_to_raw(&missing).is_err());
 
-    // Intact data + P01 has '??' erasure -> RecoveryReport must report P01's erasure repair!
-    let intact_with_p01_erasure = "\
-01: 504B 3601 0100 0000 142A 4F86 5DDC C58F  78046D
-02: 0001 0203 0405 0607 0809 0A0B 0C0D 0E0F  B16DDC
-03: 1011 1213 1415 1617 1819 1A1B 1C1D 1E1F  5E055B
-04: 000A 00A1 A2A3 A4A5 A6A7 A8A9            8AB293
-P01: ??FB DD7D 5C5F A15F BA76 1E68 4645 F69A  6CE769
-P02: E6CA 6B4D F8FB A7DA 5D26 C714 FCF1 702F  BEBF8F
-";
-    let (raw2, rep2) = decode_base16_to_raw_with_report(intact_with_p01_erasure).unwrap();
-    assert_eq!(raw2.as_slice(), raw.as_slice());
-    assert!(!rep2.is_clean());
-    assert_eq!(rep2.erasure_recovered_lines, vec![("P01".to_string(), 1)]);
-    assert_eq!(rep2.usable_parity_lines, vec![1, 2]);
+    let intact = vector.replace("P01: 91FB", "P01: ??FB");
+    let (raw, report) = decode_base16_to_raw_with_report(&intact).unwrap();
+    assert_eq!(raw, decode_base16_to_raw(vector).unwrap());
+    assert_eq!(raw[6..8], [0, 60]);
+    assert_eq!(report.erasure_recovered_lines, vec![("P01".to_string(), 1)]);
+    assert_eq!(report.usable_parity_lines, vec![1, 2]);
 }
 
 #[test]
@@ -1075,7 +1175,7 @@ fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() 
     );
     assert!(msg3.contains("line 29: missing") && msg3.contains("line 30: missing"));
 
-    // 4. Truncated inside fingerprint table (only lines 01..02) -> reports expected at least ...
+    // 4. Truncation inside the fingerprint table still gives the exact row count.
     let only_01_02: String = b16
         .lines()
         .filter(|l| l.starts_with("01:") || l.starts_with("02:"))
@@ -1084,7 +1184,7 @@ fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() 
     let err4 = decode_base16_to_raw(&only_01_02).unwrap_err();
     let msg4 = err4.to_string();
     assert!(
-        msg4.contains("incomplete backup: expected at least") && msg4.contains("found 2"),
+        msg4.contains("incomplete backup: expected 30 data lines, found 2"),
         "msg4: {msg4}"
     );
 
@@ -1130,10 +1230,7 @@ fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() 
 }
 
 #[test]
-fn base16_high_parity_stratified_search_recovers_with_mismatched_leading_parity() {
-    // 30 data lines + 12 parity lines (P01..P12), missing 5 data lines (01..05).
-    // Lexicographic enumeration would burn all 256 attempts inside the C(11, 4) = 330 combinations
-    // containing a bad P01; stratified search must resolve it immediately.
+fn base16_high_parity_does_not_search_around_conflicting_rows() {
     let backup = Backup {
         primary_fpr: [0x33u8; 32],
         primary_secret: Some(Zeroizing::new(
@@ -1148,92 +1245,161 @@ fn base16_high_parity_stratified_search_recovers_with_mismatched_leading_parity(
     };
     let b16 = backup.encode_base16(Some(&meta)).unwrap();
 
-    let p02_body = b16
+    let rows: Vec<_> = b16.lines().filter(|line| line.starts_with('P')).collect();
+    let data: Vec<_> = b16
+        .lines()
+        .filter(|l| {
+            !l.starts_with('P')
+                && !["01:", "02:", "03:", "04:", "05:"]
+                    .iter()
+                    .any(|label| l.starts_with(label))
+        })
+        .collect();
+    for bad in [&[1usize][..], &[1, 3, 12], &[1, 2, 3, 4, 5]] {
+        let mut mixed = data.join("\n");
+        let mut consistent = mixed.clone();
+        for (i, row) in rows.iter().enumerate() {
+            if bad.contains(&(i + 1)) {
+                let other = if i == 0 && bad.len() == 1 {
+                    rows[1]
+                } else {
+                    rows[5]
+                };
+                mixed.push_str(&format!(
+                    "\nP{:02}:{}",
+                    i + 1,
+                    other.split_once(':').unwrap().1
+                ));
+            } else {
+                mixed.push_str(&format!("\n{row}"));
+                consistent.push_str(&format!("\n{row}"));
+            }
+        }
+        assert!(decode_base16_to_raw(&mixed).is_err(), "bad={bad:?}");
+        let (recovered, report) = decode_base16_to_raw_with_report(&consistent).unwrap();
+        assert_eq!(recovered, raw);
+        assert_eq!(report.parity_recovered_lines, vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            report.usable_parity_lines,
+            (1..=12).filter(|i| !bad.contains(i)).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn base16_edge_fixes_typo_p_header_miscorrection_row01_suffix_and_gaps() {
+    let backup = sample_backup();
+    let raw = backup.encode_raw().unwrap();
+    let b16 = backup.encode_base16(None).unwrap();
+    let b16_p2 = backup
+        .encode_base16(Some(&Base16Meta {
+            has_unencrypted: false,
+            parity_lines: 2,
+        }))
+        .unwrap();
+
+    // 1a. Typo 'P' inside data row 04 (no parity) -> pinpoints line 4 invalid hex 'P', not line 1.
+    let typo_p = b16.replacen("04: E1E1", "04: E1P1", 1);
+    assert!(matches!(
+        decode_base16_to_raw(&typo_p),
+        Err(Error::Base16LineError {
+            line_number: 4,
+            ref reason
+        }) if reason.contains("'P'")
+    ));
+
+    // 1b. Typo 'P' inside data row 04 WITH parity -> P01 reconstructs row 04 cleanly!
+    let typo_p_with_parity = b16_p2.replacen("04: E1E1", "04: E1P1", 1);
+    let (rec_p, rep_p) = decode_base16_to_raw_with_report(&typo_p_with_parity).unwrap();
+    assert_eq!(rec_p.as_slice(), raw.as_slice());
+    assert_eq!(rep_p.parity_recovered_lines, vec![4]);
+
+    // 2. Stage-2 retry when line 01 is miscorrected into bad magic (InvalidFormat, not ChecksumMismatch).
+    let fake_header = [0xAAu8; 16];
+    let [fp0, fp1, fp2] = rs3_parity(&fake_header);
+    let mut wrong_1byte = fake_header;
+    wrong_1byte[0] ^= 0x01;
+    let fake_hex: String = wrong_1byte.iter().map(|b| format!("{b:02X}")).collect();
+    let fake_line01 = format!("01: {fake_hex}  {fp0:02X}{fp1:02X}{fp2:02X}");
+    let bad_magic_miscorrection: String = b16_p2
+        .lines()
+        .map(|l| {
+            if l.starts_with("01:") {
+                format!("{fake_line01}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let (rec_h, rep_h) = decode_base16_to_raw_with_report(&bad_magic_miscorrection).unwrap();
+    assert_eq!(rec_h.as_slice(), raw.as_slice());
+    assert!(rep_h.used_fallback);
+    assert_eq!(rep_h.parity_recovered_lines, vec![1]);
+
+    // 3. Row 01 missing its 6-char RS suffix while rows 02..08 keep them -> pinpoints line 1.
+    let row01_no_suffix: String = b16
+        .lines()
+        .map(|l| {
+            if l.starts_with("01:") {
+                format!("{}\n", l[..l.len() - 6].trim_end())
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    assert!(matches!(
+        decode_base16_to_raw(&row01_no_suffix),
+        Err(Error::Base16LineError {
+            line_number: 1,
+            ref reason
+        }) if reason.contains("missing RS suffix")
+    ));
+
+    // 4. Consecutive missing rows 03 and 04 without parity -> reports both line 3 and line 4.
+    let missing_3_4: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("03:") && !l.starts_with("04:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err_3_4 = decode_base16_to_raw(&missing_3_4).unwrap_err();
+    assert!(matches!(
+        err_3_4,
+        Error::Base16LineError { line_number: 3, .. }
+    ));
+    let msg_3_4 = err_3_4.to_string();
+    assert!(
+        msg_3_4.contains("missing line 3") && msg_3_4.contains("missing line 4"),
+        "msg_3_4: {msg_3_4}"
+    );
+
+    // 5. Mismatched parity returns InvalidFormat (no misleading "on line 1").
+    let p01_body = b16_p2
+        .lines()
+        .find(|l| l.starts_with("P01:"))
+        .unwrap()
+        .strip_prefix("P01:")
+        .unwrap();
+    let p02_body = b16_p2
         .lines()
         .find(|l| l.starts_with("P02:"))
         .unwrap()
         .strip_prefix("P02:")
         .unwrap();
-    let p06_body = b16
-        .lines()
-        .find(|l| l.starts_with("P06:"))
-        .unwrap()
-        .strip_prefix("P06:")
-        .unwrap();
-
-    let drop_five = |text: &str| -> String {
-        text.lines()
-            .filter(|l| {
-                !l.starts_with("01:")
-                    && !l.starts_with("02:")
-                    && !l.starts_with("03:")
-                    && !l.starts_with("04:")
-                    && !l.starts_with("05:")
-            })
-            .map(|l| format!("{l}\n"))
-            .collect()
-    };
-
-    // 1. P01 mistakenly copied from P02 + missing 5 data lines -> recovers immediately via d=1!
-    let bad_p01: String = b16
+    let swapped: String = b16_p2
         .lines()
         .map(|l| {
             if l.starts_with("P01:") {
                 format!("P01:{p02_body}\n")
+            } else if l.starts_with("P02:") {
+                format!("P02:{p01_body}\n")
             } else {
                 format!("{l}\n")
             }
         })
         .collect();
-    let (rec1, rep1) = decode_base16_to_raw_with_report(&drop_five(&bad_p01)).unwrap();
-    assert_eq!(rec1.as_slice(), raw.as_slice());
-    assert_eq!(rep1.parity_recovered_lines, vec![1, 2, 3, 4, 5]);
-    assert_eq!(rep1.mismatched_parity_lines, vec![1]);
-    assert_eq!(rep1.usable_parity_lines, (2..=12).collect::<Vec<_>>());
-
-    // 2. Two bad parity rows inside P01..P05 (P01, P03) AND bad P12 (so tail window also fails)
-    //    + missing 5 data lines -> recovers via d=2 stratified swap!
-    let bad_p01_p03_p12: String = b16
-        .lines()
-        .map(|l| {
-            if l.starts_with("P01:") {
-                format!("P01:{p02_body}\n")
-            } else if l.starts_with("P03:") {
-                format!("P03:{p02_body}\n")
-            } else if l.starts_with("P12:") {
-                format!("P12:{p06_body}\n")
-            } else {
-                format!("{l}\n")
-            }
-        })
-        .collect();
-    let (rec2, rep2) = decode_base16_to_raw_with_report(&drop_five(&bad_p01_p03_p12)).unwrap();
-    assert_eq!(rec2.as_slice(), raw.as_slice());
-    assert_eq!(rep2.parity_recovered_lines, vec![1, 2, 3, 4, 5]);
-    assert_eq!(rep2.mismatched_parity_lines, vec![1, 3, 12]);
-    assert_eq!(rep2.usable_parity_lines, vec![2, 4, 5, 6, 7, 8, 9, 10, 11]);
-
-    // 3. All five leading parity rows P01..P05 stale/mismatched + missing 5 data lines ->
-    //    tail-window probe recovers cleanly via P08..P12!
-    let bad_p01_to_p05: String = b16
-        .lines()
-        .map(|l| {
-            if l.starts_with("P01:")
-                || l.starts_with("P02:")
-                || l.starts_with("P03:")
-                || l.starts_with("P04:")
-                || l.starts_with("P05:")
-            {
-                let prefix = &l[..4];
-                format!("{prefix}{p06_body}\n")
-            } else {
-                format!("{l}\n")
-            }
-        })
-        .collect();
-    let (rec3, rep3) = decode_base16_to_raw_with_report(&drop_five(&bad_p01_to_p05)).unwrap();
-    assert_eq!(rec3.as_slice(), raw.as_slice());
-    assert_eq!(rep3.parity_recovered_lines, vec![1, 2, 3, 4, 5]);
-    assert_eq!(rep3.mismatched_parity_lines, vec![1, 2, 3, 4, 5]);
-    assert_eq!(rep3.usable_parity_lines, vec![6, 7, 8, 9, 10, 11, 12]);
+    let err_swap = decode_base16_to_raw(&swapped).unwrap_err();
+    assert!(
+        matches!(err_swap, Error::InvalidFormat(ref s) if s.contains("mismatched parity lines: P01, P02")),
+        "unexpected error: {err_swap}"
+    );
 }

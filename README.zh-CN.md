@@ -7,6 +7,7 @@
 剥离公钥、User ID 和签名，仅保留指纹与原始私钥段。结合对应的公钥证书即可还原，全程无需解密私钥。
 
 - **格式规范**：[SPEC.zh-CN.md](SPEC.zh-CN.md)（[English](SPEC.md)）—— 纸面自带完整恢复规则，规范内附零依赖 Python 3 恢复脚本与参考测试向量，即使未来没有 `paperkey6` 也可独立还原。
+- **设计规范**：[DESIGN.zh-CN.md](DESIGN.zh-CN.md)（[English](DESIGN.md)）—— 手工录入简写、恢复诊断规则与设计取舍。
 
 ## 体积对比
 
