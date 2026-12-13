@@ -2,199 +2,206 @@
 
 English | [简体中文](SPEC.zh-CN.md)
 
-This document specifies the **PK6 v1** backup format used by `paperkey6` to archive OpenPGP v6 (RFC 9580 / RFC 9980) secret key material on paper or other analog media.
+This document specifies **PK6 v1**, the paper-backup format used by `paperkey6` for OpenPGP v6 (RFC 9580 / RFC 9980) secret keys.
 
-A core design goal of PK6 v1 is **long-term independence**: even decades from now without the `paperkey6` binary, any developer reading this single document can write a recovery script in ~30 lines of code and reconstruct a byte-for-byte valid OpenPGP v6 Transferable Secret Key (TSK) from a paper backup and the corresponding public key certificate (TPK).
+Choose only the part(s) matching the condition of your paper backup:
 
----
+- **Paper intact** → implement **Part 1 only** and skip Parts 2 and 3.
+- **Localized typos or illegible characters** (at most 1 erroneous octet or 3 illegible octets per line) → use **Part 2** to repair the affected line(s), then run **Part 1**.
+- **Entire lines missing or destroyed** (at most $K$ lines lost) → use **Part 3** to reconstruct the missing line(s), then run **Part 1**.
 
-## 1. OpenPGP v6 Background (RFC 9580)
-
-In RFC 9580, an OpenPGP v6 `Secret-Key` (Packet Tag `5`) or `Secret-Subkey` (Packet Tag `7`) packet body consists of two contiguous byte slices:
-
-```text
-+--------------------------------------------------+----------------------------------------+
-| Public Key Prefix (10 + N bytes)                 | Secret Tail (M bytes)                  |
-|                                                  |                                        |
-| [0]     version = 0x06 (1 B)                     | S2K usage octet (1 B)                  |
-| [1..5]  creation time (u32 BE)                   | + optional v6 S2K / AEAD / CFB params  |
-| [5]     public-key algorithm ID (1 B)            | + encrypted (or cleartext) secret key  |
-| [6..10] public key octet count N (u32 BE)        | + authentication tag / checksum        |
-| [10..10+N] algorithm-specific public material    |                                        |
-+--------------------------------------------------+----------------------------------------+
-```
-
-- The first `10 + N` bytes are **byte-for-byte identical** to the corresponding `Public-Key` (Tag `6`) or `Public-Subkey` (Tag `14`) packet body.
-- Because `N` is explicitly encoded as a 4-byte big-endian unsigned integer at offset `6..10`, separating the public prefix from the `secret_tail` is **completely algorithm-agnostic** (covering Ed25519, X25519, ML-DSA-65+Ed25519, ML-DSA-87+Ed448, ML-KEM-768+X25519, ML-KEM-1024+X448, SLH-DSA, and any future v6 algorithm).
-- The 32-byte OpenPGP v6 fingerprint (RFC 9580 §5.5.4) of a primary key or subkey is:
-
-```text
-fingerprint = SHA-256( 0x9B || u32_be(len(public_body)) || public_body )
-```
-
-- When protected with AEAD (`S2K usage = 253`), OpenPGP authenticates the packet tag byte (`0xC5` for Tag 5, `0xC7` for Tag 7) and the full `public_body` as Associated Data (AAD). Re-attaching the verbatim `secret_tail` to the matching `public_body` with the original secret tag preserves AEAD authentication without requiring decryption during backup or recovery.
+**Notation**: `||` = octet concatenation; `|X|` = octet length of `X`; `BE16(x)`, `BE32(x)` = 2- and 4-octet big-endian unsigned integers; `MSB_64(X)` = leftmost 8 octets of `X`; `XOR` = bitwise exclusive-OR.
 
 ---
 
-## 2. Binary Layout (`raw` format)
+## Part 1: Core Format & Minimal Recovery
 
-All multi-byte integers are **unsigned big-endian**. There is no compression, no padding, and no extra encryption layer beyond the OpenPGP key's own S2K/AEAD protection.
+### 1.1 OpenPGP v6 Packet Model (RFC 9580)
 
-```text
-Section 1: Header (16 bytes)
-  magic_ver     [4 bytes]   ASCII "PK6" followed by version byte 0x01 (50 4B 36 01)
-  flags         [1 byte]    bit 0 (0x01): 1 if primary secret is included, 0 if offline/omitted
-                            bits 1..7: MUST be 0 in v1
-  subkey_count  [1 byte]    K = number of backed-up subkeys (0..=255)
-  reserved      [2 bytes]   MUST be 0x0000 in v1 (reserved for future extensions)
-  checksum      [8 bytes]   First 8 bytes of SHA-256(header[0..8] || Section 2 || Section 3)
-
-Section 2: Fingerprints (32 * (1 + K) bytes, starts at byte offset 16)
-  primary_fpr   [32 bytes]  Full 32-byte v6 SHA-256 fingerprint of the primary key (always present)
-  subkey_fpr[0] [32 bytes]  Full 32-byte v6 SHA-256 fingerprint of subkey 1
-  ...
-  subkey_fpr[K-1][32 bytes] Full 32-byte v6 SHA-256 fingerprint of subkey K
-
-Section 3: Secret Key Blobs (variable length, starts at byte offset 48 + 32 * K)
-  (Only if flags & 0x01 != 0)
-    primary_len [2 bytes]   u16_be byte length of primary_sec (1..=65535)
-    primary_sec [primary_len bytes] Verbatim secret_tail of primary Secret-Key packet
-
-  (Repeated K times, in the exact order of subkey_fpr[0..K])
-    subkey_len  [2 bytes]   u16_be byte length of subkey_sec (1..=65535)
-    subkey_sec  [subkey_len bytes]  Verbatim secret_tail of that Secret-Subkey packet
-```
-
-### Validation Rules
-
-1. `magic_ver` MUST equal `50 4B 36 01`.
-2. `checksum` (`raw[8..16]`) MUST equal `SHA-256(raw[0..8] || raw[16..])[0..8]`.
-3. Reserved flag bits (`flags & 0xFE`) and `reserved` (`raw[6..8]`) MUST be `0`.
-4. At least one secret MUST be present (`(flags & 0x01) != 0 || subkey_count > 0`).
-5. All fingerprints in Section 2 (`primary_fpr` and `subkey_fpr[0..K]`) MUST be pairwise distinct.
-6. Every `*_len` MUST be `>= 1`, and the end of the last secret blob MUST align exactly with EOF (no trailing bytes).
-
----
-
-## 3. Human-Readable Text Layout (`base16` format)
-
-The `base16` representation encodes the exact `raw` byte sequence as numbered uppercase hexadecimal lines, designed for paper printing, manual transcription, and OCR.
-
-### Key Property: Exact Bijection with `raw`
-
-Concatenating the data bytes from every data line in order produces the **exact byte-for-byte `raw` payload**, with zero padding or metadata mismatch.
-
-### Line Syntax
-
-- Blank lines and lines whose first non-transparent character is `#` are comments and MUST be ignored by decoders.
-- All Unicode whitespace and invisible/transparent formatting characters (spaces, tabs, CR, NBSP, full-width spaces, zero-width spaces/joiners, BOM, soft hyphens) MUST be ignored by decoders.
-- When emitted, every data line has the form:
+An OpenPGP v6 `Secret-Key` (Tag `5`, header `0xC5`) or `Secret-Subkey` (Tag `7`, header `0xC7`) packet body consists of two contiguous slices:
 
 ```text
-<line_number>: <hex_bytes>  <rs24>
++-----------------------------------------------+--------------------------------------+
+| Public Key Prefix (10 + N octets)             | Secret Tail (sec)                    |
+|  [0]        version = 0x06 (1)                |  S2K usage octet (1)                 |
+|  [1..5]     creation time (BE32)              |  + optional v6 S2K / AEAD / CFB hdr  |
+|  [5]        public-key algorithm ID (1)       |  + encrypted (or cleartext) secret   |
+|  [6..10]    public key octet count N (BE32)   |  + authentication tag / checksum     |
+|  [10..10+N] algorithm-specific public key     |                                      |
++-----------------------------------------------+--------------------------------------+
 ```
 
-- `<line_number>` is a 1-based sequential decimal integer (`1, 2, 3, ...`, zero-padded to at least 2 digits when emitted, e.g., `01:`).
-- `<hex_bytes>` is `L` bytes (`1 <= L <= 16` when emitted) encoded in hexadecimal (`0-9`, `A-F`), grouped into 2-byte (`XXXX`) clusters separated by spaces. During recovery, unreadable characters may be replaced with `?` (or `??` for a whole byte).
-- `<rs24>` is 3 systematic Reed-Solomon parity bytes (6 hex characters) forming a shortened **`RS(L + 3, L)`** codeword over **$\text{GF}(2^8)$** with primitive polynomial `0x11D` ($x^8 + x^4 + x^3 + x^2 + 1$) and generator $\alpha = 2$:
-  - Generator polynomial: $g(x) = (x - 1)(x - 2)(x - 4) = x^3 + \text{0x07}\,x^2 + \text{0x0E}\,x + \text{0x08}$.
-  - Codeword polynomial $C(x) = D(x) \cdot x^3 + P(x)$ satisfies $C(1) = C(2) = C(4) = 0$.
-  - Because `RS(L + 3, L)` is a systematic MDS code with minimum byte distance $d_{\min} = 4$:
-    - Any **1 unknown byte error** per line is auto-corrected in place.
-    - Any **2 unknown byte errors** per line are guaranteed to be detected as uncorrectable (zero miscorrection).
-    - Up to **3 marked byte erasures** (`??` or `?`) per line are recovered exactly.
-    - When the paper is undamaged, minimal recovery scripts may simply discard the trailing 3 bytes of each line and rely on the 64-bit SHA-256 checksum in `raw[8..16]`.
+- The first `10 + N` octets are byte-for-byte identical to the matching `Public-Key` (Tag `6`) or `Public-Subkey` (Tag `14`) packet body `pub`, making extraction and restoration completely algorithm-agnostic (Ed25519, X25519, ML-DSA, ML-KEM, SLH-DSA, and any future v6 algorithm).
+- The 32-octet v6 fingerprint (RFC 9580 §5.5.4) is `FPR = SHA-256(0x9B || BE32(|pub|) || pub)`.
+- For AEAD-protected keys (`S2K usage = 253`), OpenPGP authenticates the packet tag octet (`0xC5`/`0xC7`) and `pub` as Associated Data (AAD). Re-attaching verbatim `sec` to `pub` with its secret tag preserves AEAD authentication without decrypting the key.
+- Offline key stubs using GNU dummy S2K (`S2K usage = 254`, `S2K type = 101`, `"GNU" || 0x01`) are omitted during extraction (an offline primary sets `bit_0(Flags) = 0`).
+- RFC 9580 v6 ASCII Armor omits the legacy `=CRC24` footer line; decoders accept an optional `=CRC24` line for compatibility.
 
-### Optional Cross-Line Reed-Solomon Erasure Parity (`P01:`..`PK:`)
+### 1.2 Binary Layout (`raw`)
 
-To survive permanent loss of entire lines (water damage, creases, torn/burned paper), encoders MAY append $K$ systematic cross-line parity lines (`P01:`..`PK:`, case-insensitive `P`/`p` prefix), provided `N + K <= 255` where $N = \lceil \text{len}(\text{raw}) / 16 \rceil$:
-
-- Let $D_0, \dots, D_{N-1}$ be the 16-byte data rows (with the final row $D_{N-1}$ right-padded with `0x00` to 16 bytes for parity computation).
-- Using the Cauchy matrix over $\text{GF}(2^8)$ (`0x11D`) with $x_j = 255 - j$ and $y_r = r$:
-  $$P_j[c] = \bigoplus_{r=0}^{N-1} \text{gf\_mul}\big(\text{gf\_inv}((255 - j) \oplus r),\; D_r[c]\big), \quad 0 \le j < K,\; 0 \le c < 16$$
-- Each 16-byte parity row $P_j$ is emitted with its own per-line `RS(19, 16)` 3-byte suffix:
-  ```text
-  P01: <16 hex bytes>  <rs24>
-  ```
-- Every square submatrix of this Cauchy matrix is invertible (strictly MDS), allowing exact reconstruction of **any $K$ missing or damaged data lines** (including line `01` header and the final short line `N`, whose unpadded length is inferred from the PK6 v1 structure and verified by trailing zero-padding and the 64-bit SHA-256 checksum).
-- Decoders perform two-stage verification: if per-line auto-corrections fail global SHA-256 verification (e.g. a 3+ byte corrupted line hitting a rare 1/3462 single-line miscorrection), all single-line-repaired rows are downgraded to full-line erasures and reconstructed cleanly from `P01..PK`.
-
-### Decoder Input Tolerance
-
-To make manual transcription and OCR recovery ergonomic without sacrificing integrity, decoders SHOULD accept three input styles automatically:
-
-1. **Numbered lines** (`<line_number>: <hex_bytes> <rs24>`, with optional `P01:`..`PK:` parity lines): joins wrapped continuation lines lacking `:`, applies per-line `RS(L+3, L)` correction/erasure recovery and (when `P` lines are present) cross-line Cauchy RS reconstruction, and reports uncorrectable errors by the **labeled line number**.
-2. **Unnumbered lines with per-line `RS(L+3, L)`** (`<hex_bytes> <rs24>`, no `<line_number>:`): applies per-line RS verification/correction/erasure recovery and reports uncorrectable errors using the **1-based physical line number** in the input text.
-3. **Unnumbered pure hex** (no `<line_number>:` and no per-line RS suffix, arbitrary line breaks): concatenates all hex digits across non-comment lines and verifies integrity via the 64-bit SHA-256 checksum in `raw[8..16]`.
-
-### Global 16-Byte Alignment (Emitter Convention)
-
-Because Section 1 is 16 bytes and every fingerprint in Section 2 is 32 bytes, slicing `raw` uniformly into **16-byte lines** aligns every section automatically (`byte_offset = (line_number - 1) * 16`). Every line except possibly the final line is exactly 16 bytes:
-
-- **Line 1** (`0..16`): Section 1 Header (16 bytes)
-- **Lines 2–3** (`16..48`): `primary_fpr` (16 bytes + 16 bytes = 32 bytes)
-- **Next `2 * K` lines**: each `subkey_fpr[i]` (16 bytes + 16 bytes = 32 bytes)
-- **Remaining lines**: Section 3 Secret Key Blobs (16 bytes per line until EOF)
-
-Example:
+All multi-octet integers are unsigned big-endian. There is no compression, padding, or extra encryption layer.
 
 ```text
-# Header (16 B: magic "PK6\x01" + flags + subkey_count + reserved + sha256[0..8])
-01: 504B 3601 0101 0000 5E68 8CE5 A1B2 C3D4  ...
+R = H || T || FPR_0 || FPR_1 || ... || FPR_K || S_1 || ... || S_M
 
-# Primary Fingerprint (32 B, SHA-256)
-02: 4A8F 91C2 7E03 19D4 5B2A 88E1 0C77 3F60  ...
-03: B812 449A F063 217C 89E5 103D 6A4B 9901  ...
+Header (16 octets):
+  H (8 octets) = 0x504B3601 ("PK6" || 0x01) || Flags (1) || K (1) || 0x0000
+                 bit_0(Flags) = 1 iff primary secret is included; bits 1..7 MUST be 0
+                 K = backed-up subkey count (0..255); M = bit_0(Flags) + K
+  T (8 octets) = MSB_64(SHA-256(H || FPR_0 || ... || FPR_K || S_1 || ... || S_M))
 
-# Subkey 1 Fingerprint (32 B, SHA-256)
-04: E190 22AB 7C41 88F0 1122 3344 5566 7788  ...
-05: 99AA BBCC DDEE FF00 1234 5678 9ABC DEF0  ...
+Fingerprints (32 * (1 + K) octets):
+  FPR_0        = 32-octet v6 SHA-256 fingerprint of primary key (always present)
+  FPR_1..FPR_K = 32-octet v6 SHA-256 fingerprints of each backed-up subkey
 
-# Secret Key Data (...)
-06: 0078 FD28 0902 1404 A1B2 C3D4 E5F6 0708  ...
-...
+Secret Key Blobs (variable):
+  S_j          = BE16(|sec_j|) || sec_j   (1 <= |sec_j| <= 65535)
+                 Primary secret first iff bit_0(Flags) = 1, then subkeys in FPR_1..FPR_K order.
 ```
 
----
+**Validation rules**:
+1. Magic/version MUST equal `0x504B3601`; reserved flag bits (`bits 1..7`) and reserved octets MUST be `0`.
+2. `T` MUST equal `MSB_64(SHA-256(H || FPR_0 || ... || S_M))`.
+3. At least one secret MUST be present (`M >= 1`).
+4. `FPR_0, ..., FPR_K` MUST be pairwise distinct.
+5. Every `|sec_j| >= 1`, and the end of `S_M` MUST align exactly with EOF.
 
-## 4. Restoration Algorithm (Independent of `paperkey6`)
+### 1.3 Base16 Text Layout
 
-To reconstruct an OpenPGP v6 Transferable Secret Key from a decoded PK6 v1 `raw` payload and the binary packets of the public key certificate (`TPK`):
+`base16` encodes `R` as 1-based numbered uppercase hex lines (`16` octets per line, last line `1..16` octets, aligning the 16-octet header and 32-octet fingerprints), each followed by a 3-octet (6-hex) trailing suffix:
 
-1. Parse `raw` according to Section 2 and verify the 8-byte SHA-256 checksum in `raw[8..16]`.
-2. Parse the binary `TPK` packet stream (RFC 9580 §4.2 OpenPGP format headers: 1-octet `< 192`, 2-octet `192..223`, 5-octet `255 + u32_be`).
-3. For each packet in `TPK`:
-   - **Tag `6` (Public-Key)**:
-     - Verify `body[0] == 6` and `10 + u32_be(body[6..10]) == len(body)`.
-     - Compute `fpr = SHA-256(0x9B || u32_be(len(body)) || body)`.
-     - Verify `fpr == primary_fpr`.
-     - If `primary_secret` is present: emit a new-format Tag `5` (`0xC5`) packet with body `body || primary_secret`.
-     - Otherwise (offline primary): emit the original Tag `6` packet unchanged.
-   - **Tag `14` (Public-Subkey)**:
-     - Verify `body[0] == 6` and compute `fpr = SHA-256(0x9B || u32_be(len(body)) || body)`.
-     - If `fpr` matches `subkey_fpr[i]`: emit a new-format Tag `7` (`0xC7`) packet with body `body || subkey_sec[i]`.
-     - Otherwise: emit the original Tag `14` packet unchanged.
-   - **Certificate auxiliary packets** (Tag `2` Signature, Tag `13` User ID, Tag `17` User Attribute): emit unchanged.
-   - **Ignorable packets** (Tag `10` Marker, Tag `12` local Trust, Tag `21` Padding, and unknown non-critical tags `40..=63`): ignore and omit from output.
-   - **Unknown critical / non-certificate packets** (remaining tags `0..=39`): reject.
-4. Verify that every `subkey_fpr[i]` in the backup was matched. Because PK6 restoration operates at the packet level without verifying cryptographic signatures, always validate the reconstructed key with a full OpenPGP implementation (such as `sq`).
+```text
+<line_number>: <hex_octets>  <3-octet_suffix>
+```
 
-### Minimal Recovery Reference (Python 3 Pseudocode)
+- Ignore blank lines, comment lines starting with `#`, any non-numeric `P`-prefixed lines at the end, and all whitespace / invisible formatting characters.
+- For each numbered data line `01..N`, decode the hex octets, **discard the last 3 octets**, and concatenate in order to obtain `R`. Verify `T` via SHA-256.
+
+### 1.4 Restoration Steps & Minimal Reference Script
+
+Given decoded `R` and the binary single-certificate public key (`TPK`):
+1. Parse `R` and verify all Section 1.2 validation rules.
+2. Parse RFC 9580 OpenPGP-format packets (length `n`: `< 192` -> 1 octet; `192..8383` -> `((n-192) div 256 + 192) || ((n-192) mod 256)`; `> 8383` -> `0xFF || BE32(n)`):
+   - **Tag `6`** (`Public-Key`): verify v6 (`body[0] = 6`), `10 + BE32(body[6..10]) = |body|`, and `FPR = FPR_0`. Emit Tag `5` (`0xC5`) with `body || sec` if primary secret is present; else copy Tag `6` verbatim.
+   - **Tag `14`** (`Public-Subkey`): verify v6 and compute `FPR`. If `FPR` matches `FPR_i`, emit Tag `7` (`0xC7`) with `body || sec_j`; else copy Tag `14` verbatim.
+   - **Tag `2` / `13` / `17`** (Signature, User ID, User Attribute): copy verbatim.
+   - **Ignorable** (Tag `10`, `12`, `21`, non-critical `40..63`): drop. Reject any other critical/non-certificate tag or multi-cert keyring.
+3. Confirm every `sec_j` was matched. Validate the resulting TSK with a full OpenPGP implementation (e.g., `sq`) because PK6 does not verify cryptographic signatures.
+
+**Complete Part 1 recovery script (Python 3, zero dependencies; `base16` + binary `TPK` -> binary `TSK`)**:
 
 ```python
-import hashlib, struct
+import hashlib, re, struct, sys
 
-def v6_fpr(pub_body: bytes) -> bytes:
-    return hashlib.sha256(b"\x9b" + struct.pack(">I", len(pub_body)) + pub_body).digest()
+def parse_pk6_base16(text: str) -> bytes:
+    chunks = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or re.match(r"^[Pp]\d+:", s):
+            continue
+        hex_part = s.split(":", 1)[1] if ":" in s else s
+        chunks.append(bytes.fromhex(re.sub(r"\s+", "", hex_part))[:-3])
+    return b"".join(chunks)
+
+def v6_fpr(pub: bytes) -> bytes:
+    return hashlib.sha256(b"\x9b" + struct.pack(">I", len(pub)) + pub).digest()
+
+def iter_packets(data: bytes):
+    i = 0
+    while i < len(data):
+        hdr0 = data[i]; assert (hdr0 & 0xC0) == 0xC0
+        tag, l0 = hdr0 & 0x3F, data[i + 1]
+        if l0 < 192:    n, off = l0, i + 2
+        elif l0 < 224:  n, off = ((l0 - 192) << 8) + data[i + 2] + 192, i + 3
+        elif l0 == 255: n, off = struct.unpack(">I", data[i + 2:i + 6])[0], i + 6
+        else:           raise ValueError("partial body length unsupported")
+        yield tag, data[off:off + n], data[i:off + n]
+        i = off + n
 
 def encode_pkt(tag: int, body: bytes) -> bytes:
     n = len(body)
-    if n < 192:
-        hdr = bytes([0xC0 | tag, n])
-    elif n <= 8383:
-        adj = n - 192
-        hdr = bytes([0xC0 | tag, (adj >> 8) + 192, adj & 0xFF])
-    else:
-        hdr = bytes([0xC0 | tag, 255]) + struct.pack(">I", n)
+    if n < 192:     hdr = bytes([0xC0 | tag, n])
+    elif n <= 8383: hdr = bytes([0xC0 | tag, ((n - 192) >> 8) + 192, (n - 192) & 0xFF])
+    else:           hdr = bytes([0xC0 | tag, 255]) + struct.pack(">I", n)
     return hdr + body
+
+raw = parse_pk6_base16(open(sys.argv[1]).read())
+assert raw[:4] == b"PK6\x01" and raw[4] in (0, 1) and raw[6:8] == b"\x00\x00"
+assert hashlib.sha256(raw[:8] + raw[16:]).digest()[:8] == raw[8:16]
+has_pri, k = raw[4], raw[5]
+fprs = [raw[16 + 32 * i:48 + 32 * i] for i in range(1 + k)]
+off, secs = 48 + 32 * k, {}
+for fpr in ([fprs[0]] if has_pri else []) + fprs[1:]:
+    n = struct.unpack(">H", raw[off:off + 2])[0]
+    secs[fpr] = raw[off + 2:off + 2 + n]; off += 2 + n
+assert off == len(raw)
+
+out = bytearray()
+for tag, body, pkt in iter_packets(open(sys.argv[2], "rb").read()):
+    if tag == 6:
+        assert v6_fpr(body) == fprs[0]
+    if tag in (6, 14) and v6_fpr(body) in secs:
+        out += encode_pkt(5 if tag == 6 else 7, body + secs.pop(v6_fpr(body)))
+    elif tag in (2, 6, 13, 14, 17):
+        out += pkt
+assert not secs, "unmatched secrets"
+open(sys.argv[3], "wb").write(out)
 ```
+
+---
+
+## Part 2: Per-Line Error & Erasure Recovery (`RS(L+3, L)`)
+
+The 3-octet suffix $(p_0, p_1, p_2)$ on every line of $L$ payload octets ($1 \le L \le 252$, emitted as $1 \le L \le 16$) is a systematic Reed-Solomon code over **$\text{GF}(2^8)$** with primitive polynomial $p(x) = x^8 + x^4 + x^3 + x^2 + 1$ (`0x11D`) and generator $\alpha = 2$:
+
+- **Polynomial order (highest degree first)**: for codeword octets $c_0, \dots, c_{n-1}$ ($n = L + 3$, data $c_0 \dots c_{L-1}$ followed by $p_0, p_1, p_2$),
+  $$C(x) = \sum_{i=0}^{n-1} c_i x^{n - 1 - i} = D(x) \cdot x^3 + P(x)$$
+- **Generator polynomial**: $g(x) = (x - 1)(x - 2)(x - 4) = x^3 + \text{0x07}\,x^2 + \text{0x0E}\,x + \text{0x08}$.
+- **Encoding**: $P(x) = (D(x) \cdot x^3) \bmod g(x)$, so $C(1) = C(2) = C(4) = 0$.
+- **Syndromes** (Horner's method): $S_k = C(\alpha^k)$ for $k \in \{0, 1, 2\}$ ($\alpha^0 = 1, \alpha^1 = 2, \alpha^2 = 4$). The line is valid iff $S_0 = S_1 = S_2 = 0$.
+- **1-octet unknown error** (no `?` marks; $d_{\min} = 4$ guarantees **zero miscorrection on any 2-octet error**):
+  - Require $S_0, S_1, S_2$ all non-zero. Let $X = S_1 / S_0$ in $\text{GF}(2^8)$.
+  - Verify $S_1 \cdot X = S_2$ and $e = \log_\alpha(X) < n$; otherwise the line is uncorrectable.
+  - Correct index $i = n - 1 - e$ via $c_i \leftarrow c_i \oplus S_0$.
+- **1 to 3 marked erasures** (`??` for a missing octet, `?H` or `H?` for a missing nibble):
+  - Set each erased octet $c_{i_m} = 0$, compute $(S_0, S_1, S_2)$, and let $X_m = \alpha^{n - 1 - i_m}$.
+  - Solve the $t \times t$ Vandermonde system $\sum_{m=0}^{t-1} X_m^k \cdot e_m = S_k$ ($0 \le k < t$) over $\text{GF}(2^8)$, set $c_{i_m} = e_m$, and verify all three syndromes become zero.
+  - For a half-octet erasure (`?H` or `H?`), also verify that the solved octet's known nibble equals `H`.
+
+Once all damaged lines are repaired, proceed with Part 1.
+
+---
+
+## Part 3: Cross-Line Erasure Recovery (`P01..PK`)
+
+When backups include optional cross-line parity lines labeled `P01:`..`PK:` (case-insensitive `P`/`p`, with $N + K \le 255$ where $N = \lceil |R| / 16 \rceil$), up to $K$ permanently lost or uncorrectable lines can be reconstructed:
+
+- Let $D_0, \dots, D_{N-1}$ be the 16-octet data rows ($D_{N-1}$ right-padded with `0x00` to 16 octets).
+- Over $\text{GF}(2^8)$ (`0x11D`), each 16-octet parity row $P_j$ ($0 \le j < K$, labeled `P(j+1)`) is computed column-wise ($0 \le c < 16$) via the Cauchy matrix $M_{j,r} = ((255 - j) \oplus r)^{-1}$:
+  $$P_{j,c} = \bigoplus_{r=0}^{N-1} \big((255 - j) \oplus r\big)^{-1} \cdot D_{r,c} \quad \text{in } \text{GF}(2^8)$$
+- Each $P_j$ carries its own Part 2 `RS(19, 16)` 3-octet suffix (`P01: <16 hex octets>  <3-octet_suffix>`).
+- **Arbitrary parity subsetting**: because $M_{j,r}$ depends only on row index $j$ and not on total $K$, any subset of `P01..PK` may be supplied in any order as long as each row retains its label.
+- **Reconstruction**: let $\mathcal{E}$ be the $t \le K$ missing/uncorrectable data rows and pick any $t$ valid parity rows $\mathcal{P}$. For each column $c$, XOR out known data contributions from $P_{j,c}$ ($j \in \mathcal{P}$) and invert the $t \times t$ Cauchy submatrix $(M_{j,r})_{j \in \mathcal{P}, r \in \mathcal{E}}$ over $\text{GF}(2^8)$ (always invertible for $N + K \le 255$).
+- **Lost final short line**: if $D_{N-1}$ was reconstructed from parity, infer exact $|R|$ from the PK6 v1 structure (header + `32*(1+K_sub)` fingerprints + sum of `2 + |sec_j|`), verify trailing padding octets in $D_{N-1}$ are `0x00`, and confirm `T` via SHA-256.
+- **Anti-miscorrection fallback**: if Part 2 single-octet auto-corrections succeed on some lines but the global SHA-256 check `T` fails (a 3+-octet damaged line hitting the 1/3462 single-line false-positive rate), treat all Part 2 auto-corrected rows as erased and reconstruct them via Part 3.
+
+Once all missing lines are reconstructed, proceed with Part 1.
+
+---
+
+## Reference Test Vector
+
+60-octet PK6 v1 backup: primary only (`Flags = 0x01`, `K = 0`), `FPR_0 = 00 01 ... 1F`, 10-octet secret tail `00 A1 A2 A3 A4 A5 A6 A7 A8 A9` (12-octet final line `04`):
+
+```text
+01: 504B 3601 0100 0000 142A 4F86 5DDC C58F  78046D
+02: 0001 0203 0405 0607 0809 0A0B 0C0D 0E0F  B16DDC
+03: 1011 1213 1415 1617 1819 1A1B 1C1D 1E1F  5E055B
+04: 000A 00A1 A2A3 A4A5 A6A7 A8A9            8AB293
+P01: 91FB DD7D 5C5F A15F BA76 1E68 4645 F69A  6CE769
+P02: E6CA 6B4D F8FB A7DA 5D26 C714 FCF1 702F  BEBF8F
+```
+
+- **Part 1 check**: strip the last 3 octets of `01..04` (ignore `P01`/`P02`) → 60-octet `R` with `T = 142A4F865DDCC58F`.
+- **Part 2 check**: flip `00 -> FF` on `02` and replace `1011 12` with `???? ??` on `03` → both lines recover cleanly.
+- **Part 3 check**: delete `01` and `04` (in addition to the Part 2 corruptions above) → `P01`/`P02` reconstruct the exact 60-octet `R`.
