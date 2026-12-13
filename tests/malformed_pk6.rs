@@ -1087,4 +1087,153 @@ fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() 
         msg4.contains("incomplete backup: expected at least") && msg4.contains("found 2"),
         "msg4: {msg4}"
     );
+
+    // 5. 1-byte typo in the RS suffix of line 01 AND line 04 (neither touches structural bytes)
+    //    while line 30 is missing -> still reports missing line 30 instead of blaming line 01!
+    let flip_last_hex = |line: &str| -> String {
+        let mut s = line.to_string();
+        let n = s.len();
+        let repl = if &s[n - 1..n] == "0" { "1" } else { "0" };
+        s.replace_range(n - 1..n, repl);
+        s
+    };
+    let suffix_typo_01_04_drop_30: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("30:"))
+        .map(|l| {
+            if l.starts_with("01:") || l.starts_with("04:") {
+                format!("{}\n", flip_last_hex(l))
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let err5 = decode_base16_to_raw(&suffix_typo_01_04_drop_30).unwrap_err();
+    match &err5 {
+        Error::Base16LineError {
+            line_number,
+            reason,
+        } => {
+            assert_eq!(*line_number, 30);
+            assert!(
+                reason.contains("incomplete backup: expected 30 data lines, found 29"),
+                "reason: {reason}"
+            );
+            assert!(reason.contains("line 30: missing"), "reason: {reason}");
+            assert!(
+                !reason.contains("3+ corrupted bytes"),
+                "must not blame line 01/04 suffix repair: {reason}"
+            );
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn base16_high_parity_stratified_search_recovers_with_mismatched_leading_parity() {
+    // 30 data lines + 12 parity lines (P01..P12), missing 5 data lines (01..05).
+    // Lexicographic enumeration would burn all 256 attempts inside the C(11, 4) = 330 combinations
+    // containing a bad P01; stratified search must resolve it immediately.
+    let backup = Backup {
+        primary_fpr: [0x33u8; 32],
+        primary_secret: Some(Zeroizing::new(
+            std::iter::once(0xFD).chain(vec![0x7Cu8; 421]).collect(),
+        )),
+        subkeys: vec![],
+    };
+    let raw = backup.encode_raw().unwrap();
+    let meta = Base16Meta {
+        has_unencrypted: false,
+        parity_lines: 12,
+    };
+    let b16 = backup.encode_base16(Some(&meta)).unwrap();
+
+    let p02_body = b16
+        .lines()
+        .find(|l| l.starts_with("P02:"))
+        .unwrap()
+        .strip_prefix("P02:")
+        .unwrap();
+    let p06_body = b16
+        .lines()
+        .find(|l| l.starts_with("P06:"))
+        .unwrap()
+        .strip_prefix("P06:")
+        .unwrap();
+
+    let drop_five = |text: &str| -> String {
+        text.lines()
+            .filter(|l| {
+                !l.starts_with("01:")
+                    && !l.starts_with("02:")
+                    && !l.starts_with("03:")
+                    && !l.starts_with("04:")
+                    && !l.starts_with("05:")
+            })
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+
+    // 1. P01 mistakenly copied from P02 + missing 5 data lines -> recovers immediately via d=1!
+    let bad_p01: String = b16
+        .lines()
+        .map(|l| {
+            if l.starts_with("P01:") {
+                format!("P01:{p02_body}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let (rec1, rep1) = decode_base16_to_raw_with_report(&drop_five(&bad_p01)).unwrap();
+    assert_eq!(rec1.as_slice(), raw.as_slice());
+    assert_eq!(rep1.parity_recovered_lines, vec![1, 2, 3, 4, 5]);
+    assert_eq!(rep1.mismatched_parity_lines, vec![1]);
+    assert_eq!(rep1.usable_parity_lines, (2..=12).collect::<Vec<_>>());
+
+    // 2. Two bad parity rows inside P01..P05 (P01, P03) AND bad P12 (so tail window also fails)
+    //    + missing 5 data lines -> recovers via d=2 stratified swap!
+    let bad_p01_p03_p12: String = b16
+        .lines()
+        .map(|l| {
+            if l.starts_with("P01:") {
+                format!("P01:{p02_body}\n")
+            } else if l.starts_with("P03:") {
+                format!("P03:{p02_body}\n")
+            } else if l.starts_with("P12:") {
+                format!("P12:{p06_body}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let (rec2, rep2) = decode_base16_to_raw_with_report(&drop_five(&bad_p01_p03_p12)).unwrap();
+    assert_eq!(rec2.as_slice(), raw.as_slice());
+    assert_eq!(rep2.parity_recovered_lines, vec![1, 2, 3, 4, 5]);
+    assert_eq!(rep2.mismatched_parity_lines, vec![1, 3, 12]);
+    assert_eq!(rep2.usable_parity_lines, vec![2, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+    // 3. All five leading parity rows P01..P05 stale/mismatched + missing 5 data lines ->
+    //    tail-window probe recovers cleanly via P08..P12!
+    let bad_p01_to_p05: String = b16
+        .lines()
+        .map(|l| {
+            if l.starts_with("P01:")
+                || l.starts_with("P02:")
+                || l.starts_with("P03:")
+                || l.starts_with("P04:")
+                || l.starts_with("P05:")
+            {
+                let prefix = &l[..4];
+                format!("{prefix}{p06_body}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let (rec3, rep3) = decode_base16_to_raw_with_report(&drop_five(&bad_p01_to_p05)).unwrap();
+    assert_eq!(rec3.as_slice(), raw.as_slice());
+    assert_eq!(rep3.parity_recovered_lines, vec![1, 2, 3, 4, 5]);
+    assert_eq!(rep3.mismatched_parity_lines, vec![1, 2, 3, 4, 5]);
+    assert_eq!(rep3.usable_parity_lines, vec![6, 7, 8, 9, 10, 11, 12]);
 }

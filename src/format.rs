@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use zeroize::Zeroizing;
 
@@ -646,7 +646,7 @@ pub fn decode_base16_to_raw_with_report(
             ..RecoveryReport::default()
         };
         let mut repaired_phys: Vec<usize> = Vec::new();
-        let mut mode2_byte_corrected_indices: HashSet<usize> = HashSet::new();
+        let mut mode2_byte_corrected_positions: HashMap<usize, usize> = HashMap::new();
         let mut mode2_errors: Vec<(usize, String)> = Vec::new();
 
         for (data_idx, (phys_line, res)) in parsed_mode2.into_iter().enumerate() {
@@ -654,10 +654,10 @@ pub fn decode_base16_to_raw_with_report(
                 Ok((line_data, status)) => {
                     match status {
                         RsLineStatus::Clean => {}
-                        RsLineStatus::ByteCorrected { .. } => {
+                        RsLineStatus::ByteCorrected { pos } => {
                             report.byte_corrected_lines.push(phys_line.to_string());
                             repaired_phys.push(phys_line);
-                            mode2_byte_corrected_indices.insert(data_idx + 1);
+                            mode2_byte_corrected_positions.insert(data_idx + 1, pos);
                         }
                         RsLineStatus::ErasuresRecovered { count } => {
                             report
@@ -683,7 +683,7 @@ pub fn decode_base16_to_raw_with_report(
                 &mode2_raw,
                 hex_lines.len(),
                 all_lines_full_16,
-                &mode2_byte_corrected_indices,
+                &mode2_byte_corrected_positions,
             ) {
                 Some(trunc_err)
             } else if let Some(&first_repaired) = repaired_phys.first()
@@ -828,7 +828,7 @@ fn decode_numbered_base16(
             ..RecoveryReport::default()
         };
         let mut repaired_seqs: Vec<usize> = Vec::new();
-        let mut byte_corrected_seqs: HashSet<usize> = HashSet::new();
+        let mut byte_corrected_positions: HashMap<usize, usize> = HashMap::new();
         let mut found_lines = 0usize;
         let mut all_lines_full_16 = true;
         let mut errors: Vec<(usize, String)> = Vec::new();
@@ -897,10 +897,10 @@ fn decode_numbered_base16(
                 Ok((line_data, status)) => {
                     match status {
                         RsLineStatus::Clean => {}
-                        RsLineStatus::ByteCorrected { .. } => {
+                        RsLineStatus::ByteCorrected { pos } => {
                             report.byte_corrected_lines.push(format!("{seq:02}"));
                             repaired_seqs.push(seq);
-                            byte_corrected_seqs.insert(seq);
+                            byte_corrected_positions.insert(seq, pos);
                         }
                         RsLineStatus::ErasuresRecovered { count } => {
                             report
@@ -928,9 +928,12 @@ fn decode_numbered_base16(
 
         // Before blaming an auto-corrected line or failing later with a generic SHA-256 mismatch,
         // check whether trailing data lines were structurally omitted.
-        if let Some(trunc_err) =
-            check_truncated_pk6_v1(&raw, found_lines, all_lines_full_16, &byte_corrected_seqs)
-        {
+        if let Some(trunc_err) = check_truncated_pk6_v1(
+            &raw,
+            found_lines,
+            all_lines_full_16,
+            &byte_corrected_positions,
+        ) {
             return Err(trunc_err);
         }
 
@@ -1126,30 +1129,88 @@ fn try_reconstruct_with_parity(
             continue;
         }
 
-        // Try m-element parity subsets (fast path: first m rows), bounded to prevent
-        // combinatorial blow-up while tolerating swapped or mismatched parity rows when extra
-        // redundancy is present.
-        let mut combo: Vec<usize> = (0..missing_count).collect();
+        // Search m-element parity subsets in stratified distance order from the default `0..m`:
+        //   1. `d = 0`: default first `m` parity rows (`0..m`)
+        //   2. `d = 1`: single-row exclusions from `0..m` replaced by `m..p` (first `m` tries drop
+        //      each selected row once, resolving any single miswritten parity row immediately)
+        //   3. tail window `p-m..p` (rescues a stale/corrupted prefix of parity rows in 1 attempt)
+        //   4. `d = 2..=min(m, p-m)`: higher-order swaps, strictly capped by
+        //      `MAX_PARITY_SUBSET_ATTEMPTS`.
         let mut attempts = 0usize;
-        loop {
-            attempts += 1;
-            let subset: Vec<(usize, [u8; 16])> =
-                combo.iter().map(|&idx| eligible_parity[idx]).collect();
-            if let Ok(recovered_rows) = rs_recover_data_rows(n, &present_data_rows, &subset)
-                && let Some(res) = finalize_parity_recovery(
-                    n,
-                    recovered_rows,
-                    &usable_data,
-                    &usable_parity,
-                    parity_map,
-                )
-            {
+        let try_subset = |subset: &[(usize, [u8; 16])],
+                          attempts: &mut usize|
+         -> Option<(Zeroizing<Vec<u8>>, RecoveryReport)> {
+            *attempts += 1;
+            let recovered_rows = rs_recover_data_rows(n, &present_data_rows, subset).ok()?;
+            finalize_parity_recovery(n, recovered_rows, &usable_data, &usable_parity, parity_map)
+        };
+
+        // d = 0: default selection `0..m`.
+        if let Some(res) = try_subset(&eligible_parity[..missing_count], &mut attempts) {
+            return Some(res);
+        }
+
+        let p = eligible_parity.len();
+        let spare = p - missing_count;
+        if spare == 0 {
+            continue;
+        }
+
+        // d = 1: replace 1 row in `0..m` with 1 row in `m..p`.
+        // Outer loop over `pick` ensures the first `m` attempts test excluding every row in `0..m`.
+        'd1: for pick_off in 0..spare {
+            for drop_idx in 0..missing_count {
+                if attempts >= MAX_PARITY_SUBSET_ATTEMPTS {
+                    break 'd1;
+                }
+                let subset =
+                    build_swapped_subset(&eligible_parity, missing_count, &[drop_idx], &[pick_off]);
+                if let Some(res) = try_subset(&subset, &mut attempts) {
+                    return Some(res);
+                }
+            }
+        }
+
+        // Quick tail-window probe (`p-m..p`) when disjoint/distinct from `d <= 1`.
+        let tail_dist = missing_count.min(spare);
+        let mut tried_tail = false;
+        if tail_dist >= 2 && attempts < MAX_PARITY_SUBSET_ATTEMPTS {
+            tried_tail = true;
+            if let Some(res) = try_subset(&eligible_parity[p - missing_count..p], &mut attempts) {
                 return Some(res);
             }
-            if attempts >= MAX_PARITY_SUBSET_ATTEMPTS
-                || !next_combination(&mut combo, eligible_parity.len())
-            {
-                break;
+        }
+
+        // d = 2..=min(m, spare): full Vandermonde-stratified search (zero duplicates).
+        'stratified: for d in 2..=tail_dist {
+            let mut pick: Vec<usize> = (0..d).collect();
+            loop {
+                let mut drop: Vec<usize> = (0..d).collect();
+                loop {
+                    if attempts >= MAX_PARITY_SUBSET_ATTEMPTS {
+                        break 'stratified;
+                    }
+                    let is_tail_combo = tried_tail
+                        && d == tail_dist
+                        && drop.iter().enumerate().all(|(i, &v)| v == i)
+                        && pick
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &v)| v == spare - tail_dist + i);
+                    if !is_tail_combo {
+                        let subset =
+                            build_swapped_subset(&eligible_parity, missing_count, &drop, &pick);
+                        if let Some(res) = try_subset(&subset, &mut attempts) {
+                            return Some(res);
+                        }
+                    }
+                    if !next_combination(&mut drop, missing_count) {
+                        break;
+                    }
+                }
+                if !next_combination(&mut pick, spare) {
+                    break;
+                }
             }
         }
     }
@@ -1238,6 +1299,24 @@ fn finalize_parity_recovery(
     Some((padded_raw, report))
 }
 
+fn build_swapped_subset(
+    eligible_parity: &[(usize, [u8; 16])],
+    m: usize,
+    drop: &[usize],
+    pick: &[usize],
+) -> Vec<(usize, [u8; 16])> {
+    let mut subset = Vec::with_capacity(m);
+    for (idx, &row) in eligible_parity[..m].iter().enumerate() {
+        if !drop.contains(&idx) {
+            subset.push(row);
+        }
+    }
+    for &p_off in pick {
+        subset.push(eligible_parity[m + p_off]);
+    }
+    subset
+}
+
 fn next_combination(indices: &mut [usize], n: usize) -> bool {
     let k = indices.len();
     if k == 0 || k > n {
@@ -1262,14 +1341,22 @@ fn check_truncated_pk6_v1(
     raw: &[u8],
     found_lines: usize,
     all_lines_full_16: bool,
-    byte_corrected_seqs: &HashSet<usize>,
+    byte_corrected_positions: &HashMap<usize, usize>,
 ) -> Option<Error> {
+    let touched_byte = |offset: usize| -> bool {
+        let seq = offset / 16 + 1;
+        let col = offset % 16;
+        byte_corrected_positions
+            .get(&seq)
+            .is_some_and(|&pos| pos == col)
+    };
+
     if !all_lines_full_16
         || found_lines == 0
         || raw.len() != found_lines * 16
         || raw.len() < HEADER_LEN
         || raw[0..4] != MAGIC_V1
-        || byte_corrected_seqs.contains(&1)
+        || (0..8).any(touched_byte)
     {
         return None;
     }
@@ -1305,9 +1392,7 @@ fn check_truncated_pk6_v1(
                 false,
             ));
         }
-        let seq_hi = pos / 16 + 1;
-        let seq_lo = (pos + 1) / 16 + 1;
-        if byte_corrected_seqs.contains(&seq_hi) || byte_corrected_seqs.contains(&seq_lo) {
+        if touched_byte(pos) || touched_byte(pos + 1) {
             return None;
         }
         let len = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
