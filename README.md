@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Extract and restore secret material from OpenPGP v6 (RFC 9580 / RFC 9980) keys for paper backups.
+An OpenPGP v6 (RFC 9580 / RFC 9980) implementation of the `paperkey` approach for paper backups of secret keys.
 
 Public keys, user IDs, and signatures are stripped; only fingerprints and raw secret packets are kept. Works without decrypting the key.
 
@@ -45,11 +45,11 @@ sq key export --cert <FPR> | paperkey6 extract --key <FPR1> --key <FPR2>
 
 Combines a public key certificate (Armor or binary) with a PK6 backup from `stdin` or `--secrets`. For damaged paper, replace illegible hex digits with `?` (or `??` per byte) for per-line recovery, or omit permanently lost lines when `P01..PK` parity rows are present. Outputs RFC 9580 ASCII Armor by default (`--binary` for raw packets).
 
-`paperkey6` operates at the packet level without verifying cryptographic signatures; always validate the restored key with a full OpenPGP implementation (e.g., `sq key import`).
+`paperkey6` operates at the packet level without verifying cryptographic signatures; always validate the restored key with a full OpenPGP implementation (e.g., `sq inspect` or `sq key import`).
 
 ```sh
-# Restore via stdin and import directly (or pass --secrets <FILE> for a transcribed backup)
-sq key export --cert <FPR> | paperkey6 extract | paperkey6 restore --pubring pub.asc | sq key import
+# Dry-run restore via stdin without modifying the keystore (pass --secrets <FILE> for a transcribed backup)
+sq key export --cert <FPR> | paperkey6 extract | paperkey6 restore --pubring pub.asc | sq inspect
 ```
 
 ### Inspect
