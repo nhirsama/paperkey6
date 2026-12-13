@@ -260,20 +260,37 @@ fn cli_inspect_reports_exact_errors_on_corrupted_backups() {
     let b16 = String::from_utf8(run_paperkey6(&["extract"], Some(&tsk)).stdout).unwrap();
     let mut raw = run_paperkey6(&["extract", "-f", "raw"], Some(&tsk)).stdout;
 
-    // Tamper line 02 in base16 -> inspect must fail and mention line 2 + CRC-24.
-    let mut lines: Vec<String> = b16.lines().map(ToString::to_string).collect();
-    let line2_idx = lines.iter().position(|l| l.starts_with("02:")).unwrap();
-    let mut l2 = lines[line2_idx].clone();
-    let repl = if &l2[4..5] == "0" { "1" } else { "0" };
-    l2.replace_range(4..5, repl);
-    lines[line2_idx] = l2;
-    let mutated_b16 = lines.join("\n");
+    // 1-byte typo on line 02 auto-corrects via per-line RS(L+3, L) and reports Recovery in inspect!
+    let mut lines_1b: Vec<String> = b16.lines().map(ToString::to_string).collect();
+    let line2_idx = lines_1b.iter().position(|l| l.starts_with("02:")).unwrap();
+    let mut l2_1b = lines_1b[line2_idx].clone();
+    let repl1 = if &l2_1b[4..5] == "0" { "1" } else { "0" };
+    l2_1b.replace_range(4..5, repl1);
+    lines_1b[line2_idx] = l2_1b;
+    let insp_repaired = run_paperkey6(&["inspect"], Some(lines_1b.join("\n").as_bytes()));
+    assert!(insp_repaired.status.success());
+    let stdout_rep = String::from_utf8_lossy(&insp_repaired.stdout);
+    assert!(
+        stdout_rep.contains("Integrity:   OK"),
+        "stdout: {stdout_rep}"
+    );
+    assert!(stdout_rep.contains("Recovery:"), "stdout: {stdout_rep}");
+
+    // 2-byte tamper on line 02 -> inspect must fail and mention line 2 + Reed-Solomon.
+    let mut lines_2b: Vec<String> = b16.lines().map(ToString::to_string).collect();
+    let mut l2_2b = lines_2b[line2_idx].clone();
+    let r1 = if &l2_2b[4..5] == "0" { "1" } else { "0" };
+    let r2 = if &l2_2b[6..7] == "0" { "1" } else { "0" };
+    l2_2b.replace_range(4..5, r1);
+    l2_2b.replace_range(6..7, r2);
+    lines_2b[line2_idx] = l2_2b;
+    let mutated_b16 = lines_2b.join("\n");
 
     let insp_b16 = run_paperkey6(&["inspect"], Some(mutated_b16.as_bytes()));
     assert!(!insp_b16.status.success());
     let stderr_b16 = String::from_utf8_lossy(&insp_b16.stderr);
     assert!(stderr_b16.contains("line 2"), "stderr: {stderr_b16}");
-    assert!(stderr_b16.contains("CRC-24"), "stderr: {stderr_b16}");
+    assert!(stderr_b16.contains("Reed-Solomon"), "stderr: {stderr_b16}");
 
     // Tamper raw payload -> inspect must fail with SHA-256 checksum mismatch.
     raw[20] ^= 0xFF;
@@ -540,4 +557,77 @@ fn cli_key_filter_allows_extracting_encrypted_key_from_mixed_protection_tsk() {
     let bad = run_paperkey6(&["extract", "--key", &p_fpr[..16], "-f", "raw"], Some(&tsk));
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("unencrypted"));
+}
+
+#[test]
+fn cli_extract_parity_and_damaged_paper_restore() {
+    let tmp = TempDir::new("cli-parity");
+    let (tsk, tpk) = make_synthetic_keypair();
+    let pub_file = tmp.path().join("pub.pgp");
+    fs::write(&pub_file, &tpk).unwrap();
+
+    // --parity with -f raw must be rejected cleanly.
+    let bad_raw = run_paperkey6(&["extract", "-f", "raw", "--parity", "4"], Some(&tsk));
+    assert!(!bad_raw.status.success());
+    assert!(String::from_utf8_lossy(&bad_raw.stderr).contains("--parity"));
+
+    // Extract base16 with 4 cross-line RS parity lines.
+    let ext = run_paperkey6(&["extract", "--parity", "4"], Some(&tsk));
+    assert!(
+        ext.status.success(),
+        "extract --parity 4 failed: {}",
+        String::from_utf8_lossy(&ext.stderr)
+    );
+    let b16 = String::from_utf8(ext.stdout).unwrap();
+    assert!(b16.contains("P01:") && b16.contains("P04:"));
+
+    // Simulate severe physical damage:
+    // - Drop line 01 (Header!) completely
+    // - Drop line 03 completely
+    // - Corrupt line 05 with an uncorrectable 2-byte error
+    // - Introduce 3 unreadable bytes (`???? ?1`) on line 04 (healed per-line!)
+    let damaged: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("01:") && !l.starts_with("03:"))
+        .map(|l| {
+            if l.starts_with("05:") {
+                "05: DEAD BEEF DEAD BEEF DEAD BEEF DEAD BEEF  000000".to_string()
+            } else if l.starts_with("04:") {
+                let mut s = l.to_string();
+                s.replace_range(4..8, "????");
+                s
+            } else {
+                l.to_string()
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+
+    // Inspect & restore must both succeed and reconstruct the exact bit-for-bit TSK!
+    let insp = run_paperkey6(&["inspect"], Some(damaged.as_bytes()));
+    assert!(
+        insp.status.success(),
+        "inspect damaged parity backup failed: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let insp_out = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_out.contains("Integrity:   OK"));
+    assert!(insp_out.contains("Recovery:"));
+
+    let res = run_paperkey6(
+        &[
+            "restore",
+            "--pubring",
+            pub_file.to_str().unwrap(),
+            "--binary",
+        ],
+        Some(damaged.as_bytes()),
+    );
+    assert!(
+        res.status.success(),
+        "restore damaged parity backup failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(res.stdout, tsk);
+    assert!(String::from_utf8_lossy(&res.stderr).contains("Reed-Solomon FEC repaired backup"));
 }

@@ -28,8 +28,11 @@ cargo install --path .
 从文件或 `stdin` 读取 OpenPGP v6 私钥（自动识别 Armor / 二进制）。明文私钥默认拒绝，需传 `--allow-unencrypted`。
 
 ```sh
-# 导出带每行 CRC-24 校验的 base16 文本（默认）
+# 导出带每行 Reed-Solomon 前向纠错的 base16 文本（默认，每行自动纠 1 字节错或补最多 3 字节 '?' 缺失）
 sq key export --cert <FPR> | paperkey6 extract -o backup.txt
+
+# 额外附加 K 条跨行 RS 校验行（P01..PK），可无损恢复任意 K 整行永久损毁/缺失
+sq key export --cert <FPR> | paperkey6 extract --parity 4 -o backup.txt
 
 # 导出原始二进制（配合管道使用）
 sq key export --cert <FPR> | paperkey6 extract -f raw | base64 -w0 | qrencode -t SVG -o backup.svg
@@ -51,7 +54,7 @@ paperkey6 restore --pubring pub.asc --secrets backup.txt -o secret.asc
 
 ### 校验（`inspect`）
 
-无需公钥，直接校验逐行 CRC-24 与整体 SHA-256 并查看包含的指纹：
+无需公钥，直接校验逐行/跨行 Reed-Solomon 纠错码与整体 SHA-256 并查看包含的指纹：
 
 ```sh
 paperkey6 inspect backup.txt

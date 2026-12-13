@@ -9,12 +9,12 @@ use common::{TempDir, run_paperkey6, run_sq, sq_available};
 use paperkey6::armor::{
     ARMOR_PRIVATE_KEY, ARMOR_PUBLIC_KEY, base64_encode, decode_maybe_armored, encode_armor,
 };
-use paperkey6::crc24::crc24;
 use paperkey6::format::{decode_auto, format_fpr_compact, format_fpr_grouped};
 use paperkey6::openpgp::{
     TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY, encode_new_format_packet,
     inspect_v6_secret_protection, parse_packets, split_v6_key_body, v6_fingerprint,
 };
+use paperkey6::rs::rs3_parity;
 
 const DEFAULT_SEED: u64 = 0x51C0_DE60_2026_1212;
 const DEFAULT_CASES: usize = 36;
@@ -437,6 +437,7 @@ enum BackupTransport {
     Base16Mode1MessyWrapped,
     Base16Mode2Unnumbered,
     Base16Mode3PureHex,
+    Base16WithParityDamaged,
     Raw,
 }
 
@@ -446,6 +447,7 @@ impl BackupTransport {
         Self::Base16Mode1MessyWrapped,
         Self::Base16Mode2Unnumbered,
         Self::Base16Mode3PureHex,
+        Self::Base16WithParityDamaged,
         Self::Raw,
     ];
 }
@@ -975,14 +977,21 @@ fn mess_up_base16_mode1(canonical: &str, seed: u64) -> String {
 
 fn encode_messy_base16_mode2(raw: &[u8], seed: u64) -> String {
     let mut rng = Rng::new(seed ^ 0x2222_CAFE);
-    let mut out = String::from("\u{FEFF}# messy Mode 2 unnumbered + per-line CRC-24\r\n");
+    let mut out = String::from("\u{FEFF}# messy Mode 2 unnumbered + per-line RS(L+3, L)\r\n");
     let mut pos = 0usize;
+    let mut line_idx = 0usize;
     while pos < raw.len() {
         let width = (1 + rng.gen_range(24)).min(raw.len() - pos);
         let chunk = &raw[pos..pos + width];
         pos += width;
         let mut hex: String = chunk.iter().map(|b| format!("{b:02X}")).collect();
-        hex.push_str(&format!("{:06X}", crc24(chunk)));
+        let [p0, p1, p2] = rs3_parity(chunk);
+        hex.push_str(&format!("{p0:02X}{p1:02X}{p2:02X}"));
+        // Inject a 1-byte typo on line 1 (healed per-line!) when >= 2 lines exist.
+        if line_idx == 1 && hex.len() >= 8 {
+            let repl = if hex.starts_with('0') { "1" } else { "0" };
+            hex.replace_range(0..1, repl);
+        }
         let mixed: String = hex
             .chars()
             .map(|c| {
@@ -997,6 +1006,75 @@ fn encode_messy_base16_mode2(raw: &[u8], seed: u64) -> String {
         if rng.gen_bool(1, 4) {
             out.push_str("# interleaved comment\n");
         }
+        line_idx += 1;
+    }
+    out
+}
+
+/// Simulate physical paper damage on a `--parity 4` Base16 backup:
+/// - Delete line 01 (Header) and the final data line completely
+/// - Corrupt a middle data line with a 2-byte error (uncorrectable per-line -> recovered by RS parity)
+/// - Inject a 1-byte typo and `??` erasures on surviving lines (healed per-line!)
+fn damage_parity_base16(canonical_with_parity: &str) -> String {
+    let data_seqs: Vec<usize> = canonical_with_parity
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with('P') {
+                return None;
+            }
+            t.split_once(':')?.0.trim().parse::<usize>().ok()
+        })
+        .collect();
+    let last_seq = *data_seqs.last().unwrap_or(&4);
+    let mid_seq = (last_seq / 2).max(2);
+
+    let mut out = String::new();
+    for line in canonical_with_parity.lines() {
+        let t = line.trim();
+        if let Some((lbl, rest)) = t.split_once(':') {
+            let lbl_t = lbl.trim();
+            if let Ok(seq) = lbl_t.parse::<usize>() {
+                if seq == 1 || seq == last_seq {
+                    // Completely burned off the page!
+                    continue;
+                }
+                if seq == mid_seq {
+                    // Severely mangled (2+ byte error -> must be reconstructed by P01..P04).
+                    out.push_str(&format!(
+                        "{lbl_t}: DEAD BEEF DEAD BEEF DEAD BEEF DEAD BEEF  000000\n"
+                    ));
+                    continue;
+                }
+                if seq == 2 && rest.len() >= 10 {
+                    // Mark 2 bytes unreadable (`????`) on line 02 -> healed per-line!
+                    let mut s = line.to_string();
+                    let colon = s.find(':').unwrap();
+                    let start = colon + 2;
+                    if start + 4 <= s.len() {
+                        s.replace_range(start..start + 4, "????");
+                    }
+                    out.push_str(&s);
+                    out.push('\n');
+                    continue;
+                }
+                if seq == 3 && rest.len() >= 6 {
+                    // 1-byte typo on line 03 -> auto-corrected per-line!
+                    let mut s = line.to_string();
+                    let colon = s.find(':').unwrap();
+                    let idx = colon + 2;
+                    if idx < s.len() {
+                        let repl = if &s[idx..idx + 1] == "0" { "1" } else { "0" };
+                        s.replace_range(idx..idx + 1, repl);
+                    }
+                    out.push_str(&s);
+                    out.push('\n');
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
@@ -1956,9 +2034,15 @@ fn execute_and_verify(scenario: &Scenario, case_id: usize) -> Result<RunOutcome,
     }
 
     // 3. Extract via `paperkey6` CLI + Oracle Layer 1 (unencrypted policy check).
+    let mut effective_transport = scenario.backup_transport;
     let mut base_ext_args: Vec<String> = vec!["extract".into()];
-    if matches!(scenario.backup_transport, BackupTransport::Raw) {
+    if matches!(effective_transport, BackupTransport::Raw) {
         base_ext_args.extend(["-f".into(), "raw".into()]);
+    } else if matches!(
+        effective_transport,
+        BackupTransport::Base16WithParityDamaged
+    ) {
+        base_ext_args.extend(["--parity".into(), "4".into()]);
     }
     base_ext_args.extend(extract_filter_args.clone());
 
@@ -1982,18 +2066,41 @@ fn execute_and_verify(scenario: &Scenario, case_id: usize) -> Result<RunOutcome,
     }
 
     let backup_file = tmp.path().join("backup.pk6");
-    let mut ext_args = base_ext_args;
+    let mut ext_args = base_ext_args.clone();
     if !scenario.extract_via_stdin {
         ext_args.push(tsk_input_path.to_str().unwrap().into());
         ext_args.extend(["-o".into(), backup_file.to_str().unwrap().into()]);
     }
     let ext_refs: Vec<&str> = ext_args.iter().map(String::as_str).collect();
-    let ext_out = run_paperkey6(
+    let mut ext_out = run_paperkey6(
         &ext_refs,
         scenario
             .extract_via_stdin
             .then_some(tsk_input_bytes.as_slice()),
     );
+    // If an extraordinarily large multi-RSA4k backup exceeds GF(2^8) 255-line single-block parity,
+    // fall back cleanly to canonical base16 without --parity.
+    if !ext_out.status.success()
+        && matches!(
+            effective_transport,
+            BackupTransport::Base16WithParityDamaged
+        )
+        && String::from_utf8_lossy(&ext_out.stderr).contains("single-block limit")
+    {
+        effective_transport = BackupTransport::Base16Canonical;
+        let _ = fs::remove_file(&backup_file);
+        let fallback_args: Vec<String> = ext_args
+            .into_iter()
+            .filter(|a| a != "--parity" && a != "4")
+            .collect();
+        let fb_refs: Vec<&str> = fallback_args.iter().map(String::as_str).collect();
+        ext_out = run_paperkey6(
+            &fb_refs,
+            scenario
+                .extract_via_stdin
+                .then_some(tsk_input_bytes.as_slice()),
+        );
+    }
     if !ext_out.status.success() {
         return Err(format!(
             "paperkey6 extract failed (selection={effective_selection:?}, selected_unenc={selected_has_unencrypted}): {}",
@@ -2049,9 +2156,9 @@ fn execute_and_verify(scenario: &Scenario, case_id: usize) -> Result<RunOutcome,
         }
     }
 
-    // Transform into requested transport form (Canonical, Mode 1 wrapped, Mode 2, Mode 3, or Raw).
+    // Transform into requested transport form (Canonical, Mode 1 wrapped, Mode 2, Mode 3, Parity Damaged, or Raw).
     let transport_seed = (case_id as u64).wrapping_mul(0x9E37_79B9);
-    let transport_bytes = match scenario.backup_transport {
+    let transport_bytes = match effective_transport {
         BackupTransport::Base16Canonical | BackupTransport::Raw => extracted_bytes,
         BackupTransport::Base16Mode1MessyWrapped => {
             let text =
@@ -2064,6 +2171,11 @@ fn execute_and_verify(scenario: &Scenario, case_id: usize) -> Result<RunOutcome,
         BackupTransport::Base16Mode3PureHex => {
             encode_messy_base16_mode3(&canonical_raw, transport_seed).into_bytes()
         }
+        BackupTransport::Base16WithParityDamaged => {
+            let text =
+                String::from_utf8(extracted_bytes).map_err(|e| format!("base16 not utf8: {e}"))?;
+            damage_parity_base16(&text).into_bytes()
+        }
     };
     let transport_file = tmp.path().join("transport.pk6");
     fs::write(&transport_file, &transport_bytes).unwrap();
@@ -2071,12 +2183,13 @@ fn execute_and_verify(scenario: &Scenario, case_id: usize) -> Result<RunOutcome,
     // 4. Inspect check via CLI.
     let inspect_fmt_args: Vec<&str> = match scenario.input_format_mode {
         InputFormatMode::Auto => vec!["inspect"],
-        InputFormatMode::Explicit => match scenario.backup_transport {
+        InputFormatMode::Explicit => match effective_transport {
             BackupTransport::Raw => vec!["inspect", "--input-format", "raw"],
             BackupTransport::Base16Canonical
             | BackupTransport::Base16Mode1MessyWrapped
             | BackupTransport::Base16Mode2Unnumbered
-            | BackupTransport::Base16Mode3PureHex => {
+            | BackupTransport::Base16Mode3PureHex
+            | BackupTransport::Base16WithParityDamaged => {
                 vec!["inspect", "--input-format", "base16"]
             }
         },
@@ -2251,12 +2364,13 @@ fn execute_and_verify(scenario: &Scenario, case_id: usize) -> Result<RunOutcome,
     ];
     if matches!(scenario.input_format_mode, InputFormatMode::Explicit) {
         res_args.push("--input-format".into());
-        res_args.push(match scenario.backup_transport {
+        res_args.push(match effective_transport {
             BackupTransport::Raw => "raw".into(),
             BackupTransport::Base16Canonical
             | BackupTransport::Base16Mode1MessyWrapped
             | BackupTransport::Base16Mode2Unnumbered
-            | BackupTransport::Base16Mode3PureHex => "base16".into(),
+            | BackupTransport::Base16Mode3PureHex
+            | BackupTransport::Base16WithParityDamaged => "base16".into(),
         });
     }
     if matches!(scenario.restore_out_encoding, OutputWireEncoding::Binary) {
@@ -3130,17 +3244,11 @@ fn rejects_sq_multi_cert_keyring_on_extract_and_restore() {
         "--output",
         p2.to_str().unwrap(),
     ]);
-    run_sq(&[
-        "--home",
-        "none",
-        "--batch",
-        "keyring",
-        "merge",
-        p1.to_str().unwrap(),
-        p2.to_str().unwrap(),
-        "--output",
-        multi_pub.to_str().unwrap(),
-    ]);
+    // Concatenate p1 || p2 in deterministic order (p1 first) so restore matches p1's primary
+    // fingerprint and then MUST fail specifically with `MultipleCertificates` upon reaching p2!
+    let mut multi_pub_bin = decode_maybe_armored(&fs::read(&p1).unwrap()).unwrap();
+    multi_pub_bin.extend_from_slice(&decode_maybe_armored(&fs::read(&p2).unwrap()).unwrap());
+    fs::write(&multi_pub, &multi_pub_bin).unwrap();
 
     let res = run_paperkey6(
         &["restore", "--pubring", multi_pub.to_str().unwrap()],

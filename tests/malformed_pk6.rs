@@ -1,10 +1,11 @@
 use zeroize::Zeroizing;
 
-use paperkey6::crc24::crc24;
 use paperkey6::error::Error;
 use paperkey6::format::{
-    Backup, BackupFormat, MAGIC_V1, SubkeyBackup, decode_auto, decode_base16_to_raw,
+    Backup, BackupFormat, Base16Meta, MAGIC_V1, SubkeyBackup, decode_auto, decode_base16_to_raw,
+    decode_base16_to_raw_with_report,
 };
+use paperkey6::rs::rs3_parity;
 
 fn sample_backup() -> Backup {
     Backup {
@@ -326,30 +327,48 @@ fn base16_rejects_bad_hex_unicode_and_short_lines_without_panicking() {
 }
 
 #[test]
-fn base16_pinpoints_crc_error_on_header_and_crc_digits() {
-    let valid = sample_backup().encode_base16(None).unwrap();
+fn base16_auto_heals_single_byte_and_pinpoints_two_byte_rs_errors() {
+    let backup = sample_backup();
+    let raw = backup.encode_raw().unwrap();
+    let valid = backup.encode_base16(None).unwrap();
 
-    // Tamper 1 hex char in the Header (line 01).
-    let bad_header = valid.replacen("01: 504B", "01: 504A", 1);
+    // 1-byte tamper in the Header (line 01) auto-heals via per-line RS(19, 16)!
+    let healed_header = valid.replacen("01: 504B", "01: 504A", 1);
+    let (decoded_raw, report) = decode_base16_to_raw_with_report(&healed_header).unwrap();
+    assert_eq!(decoded_raw.as_slice(), raw.as_slice());
+    assert_eq!(report.byte_corrected_lines, vec!["01"]);
+
+    // 2-byte tamper in the Header (line 01) is guaranteed uncorrectable and pinpoints line 1.
+    let bad_header = valid.replacen("01: 504B", "01: 514A", 1);
     assert!(matches!(
         decode_base16_to_raw(&bad_header),
         Err(Error::Base16LineError { line_number: 1, .. })
     ));
 
-    // Tamper 1 hex char in the CRC-24 itself on the final line.
+    // 2-byte tamper in the RS parity suffix itself on the final line pinpoints the final line.
     let mut lines: Vec<String> = valid.lines().map(ToString::to_string).collect();
     let last_idx = lines.iter().rposition(|l| !l.trim().is_empty()).unwrap();
     let last_line = lines[last_idx].clone();
-    let last_char = last_line.chars().last().unwrap();
-    let flipped = if last_char == '0' { '1' } else { '0' };
-    let mut mutated_last = last_line[..last_line.len() - 1].to_string();
-    mutated_last.push(flipped);
+    let n = last_line.len();
+    let b1 = if &last_line[n - 1..n] == "0" {
+        "1"
+    } else {
+        "0"
+    };
+    let b2 = if &last_line[n - 3..n - 2] == "0" {
+        "1"
+    } else {
+        "0"
+    };
+    let mut mutated_last = last_line.clone();
+    mutated_last.replace_range(n - 1..n, b1);
+    mutated_last.replace_range(n - 3..n - 2, b2);
     lines[last_idx] = mutated_last;
-    let bad_crc_text = lines.join("\n");
+    let bad_rs_text = lines.join("\n");
 
     let last_seq: usize = last_line.split(':').next().unwrap().trim().parse().unwrap();
     assert!(matches!(
-        decode_base16_to_raw(&bad_crc_text),
+        decode_base16_to_raw(&bad_rs_text),
         Err(Error::Base16LineError { line_number, .. }) if line_number == last_seq
     ));
 }
@@ -373,8 +392,8 @@ fn base16_accepts_lowercase_crlf_bom_and_arbitrary_spacing() {
         } else {
             chunk.iter().map(|b| format!("{b:02x}")).collect::<String>()
         };
-        let c = crc24(chunk);
-        custom.push_str(&format!("{seq}: {hex} {c:06x}\r\n"));
+        let [p0, p1, p2] = rs3_parity(chunk);
+        custom.push_str(&format!("{seq}: {hex} {p0:02x}{p1:02x}{p2:02x}\r\n"));
     }
 
     let (decoded, fmt) = decode_auto(custom.as_bytes()).unwrap();
@@ -404,12 +423,12 @@ fn base16_accepts_lowercase_crlf_bom_and_arbitrary_spacing() {
 }
 
 // ---------------------------------------------------------------------------
-// Unnumbered per-line CRC-24 (Mode 2), transparent chars, wrapped lines,
-// and raw-hex arbitrary line breaks (Mode 3)
+// Unnumbered per-line RS(L+3, L) (Mode 2), transparent chars, wrapped lines,
+// cross-line parity recovery, and raw-hex arbitrary line breaks (Mode 3)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn base16_mode2_unnumbered_with_crc_and_physical_line_errors() {
+fn base16_mode2_unnumbered_with_rs_and_physical_line_errors() {
     let backup = sample_backup();
     let raw = backup.encode_raw().unwrap();
 
@@ -424,8 +443,8 @@ fn base16_mode2_unnumbered_with_crc_and_physical_line_errors() {
     ];
     for chunk in raw.chunks(16) {
         let hex: String = chunk.iter().map(|b| format!("{b:02X}")).collect();
-        let c = crc24(chunk);
-        lines.push(format!("{hex}  {c:06X}"));
+        let [p0, p1, p2] = rs3_parity(chunk);
+        lines.push(format!("{hex}  {p0:02X}{p1:02X}{p2:02X}"));
     }
     let valid_text = lines.join("\n");
 
@@ -433,12 +452,20 @@ fn base16_mode2_unnumbered_with_crc_and_physical_line_errors() {
     assert_eq!(fmt, BackupFormat::Base16);
     assert_eq!(decoded.encode_raw().unwrap().as_slice(), raw.as_slice());
 
-    // Tamper the 3rd data line -> it sits on physical line 8 (5 header/blank lines + 3).
-    let mut tampered = lines.clone();
+    // 1-byte typo on physical line 8 auto-heals!
+    let mut healed = lines.clone();
     let target_idx = 5 + 2; // 0-based index 7 => physical line 8
-    let orig = tampered[target_idx].clone();
-    let flipped = if orig.starts_with('0') { '1' } else { '0' };
-    tampered[target_idx] = format!("{flipped}{}", &orig[1..]);
+    let orig = healed[target_idx].clone();
+    let f1 = if orig.starts_with('0') { '1' } else { '0' };
+    healed[target_idx] = format!("{f1}{}", &orig[1..]);
+    let (healed_raw, rep) = decode_base16_to_raw_with_report(&healed.join("\n")).unwrap();
+    assert_eq!(healed_raw.as_slice(), raw.as_slice());
+    assert_eq!(rep.byte_corrected_lines, vec!["8"]);
+
+    // 2-byte tamper on physical line 8 -> must fail and pinpoint physical line 8!
+    let mut tampered = lines.clone();
+    let f2 = if orig.as_bytes()[2] == b'0' { '1' } else { '0' };
+    tampered[target_idx] = format!("{f1}{}{f2}{}", &orig[1..2], &orig[3..]);
     let err = decode_base16_to_raw(&tampered.join("\n")).unwrap_err();
     match err {
         Error::Base16LineError {
@@ -449,7 +476,7 @@ fn base16_mode2_unnumbered_with_crc_and_physical_line_errors() {
                 line_number, 8,
                 "must report 1-based physical line number 8, got {line_number}"
             );
-            assert!(reason.contains("CRC-24 mismatch"), "reason: {reason}");
+            assert!(reason.contains("Reed-Solomon"), "reason: {reason}");
         }
         other => panic!("unexpected error: {other}"),
     }
@@ -489,13 +516,69 @@ fn base16_ignores_all_transparent_characters() {
                 _ => hex.push_str("\t\u{200C}\u{200D}\u{2060}"),
             }
         }
-        let c = crc24(chunk);
-        text.push_str(&format!("\u{FEFF}{hex}\u{200B}{c:06X}\u{3000}\r\n"));
+        let [p0, p1, p2] = rs3_parity(chunk);
+        text.push_str(&format!(
+            "\u{FEFF}{hex}\u{200B}{p0:02X}{p1:02X}{p2:02X}\u{3000}\r\n"
+        ));
     }
 
     let (decoded, fmt) = decode_auto(text.as_bytes()).unwrap();
     assert_eq!(fmt, BackupFormat::Base16);
     assert_eq!(decoded.encode_raw().unwrap().as_slice(), raw.as_slice());
+}
+
+#[test]
+fn base16_parity_rejects_too_many_missing_lines_and_handles_stage2_fallback() {
+    let backup = sample_backup();
+    let raw = backup.encode_raw().unwrap();
+    let meta = Base16Meta {
+        has_unencrypted: false,
+        parity_lines: 2,
+    };
+    let b16 = backup.encode_base16(Some(&meta)).unwrap();
+
+    // Dropping 3 data lines with only 2 parity lines must fail cleanly.
+    let dropped3: String = b16
+        .lines()
+        .filter(|l| !l.starts_with("01:") && !l.starts_with("02:") && !l.starts_with("03:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(matches!(
+        decode_base16_to_raw(&dropped3),
+        Err(Error::Base16LineError { .. })
+    ));
+
+    // Construct a deliberate Stage-2 anti-miscorrection fallback test:
+    // Replace line 04 with a DIFFERENT valid RS(19, 16) codeword (zero syndrome? No, flip 1 byte
+    // of a different valid codeword so per-line RS "auto-corrects" line 04 to the WRONG bytes!),
+    // while keeping parity lines P01 and P02 intact -> Stage 1 fails SHA-256, Stage 2 downgrades
+    // line 04 to an erasure and recovers the exact original line 04 from P01!
+    let fake_data = [0xAAu8; 16];
+    let [fp0, fp1, fp2] = rs3_parity(&fake_data);
+    let mut wrong_1byte_err = fake_data;
+    wrong_1byte_err[0] ^= 0x01; // 1 byte away from fake_data's codeword -> RS repairs to fake_data!
+    let fake_hex: String = wrong_1byte_err.iter().map(|b| format!("{b:02X}")).collect();
+    let fake_line04 = format!("04: {fake_hex}  {fp0:02X}{fp1:02X}{fp2:02X}");
+
+    let miscorrected_input: String = b16
+        .lines()
+        .map(|l| {
+            if l.starts_with("04:") {
+                fake_line04.as_str()
+            } else {
+                l
+            }
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+
+    let (recovered, report) = decode_base16_to_raw_with_report(&miscorrected_input).unwrap();
+    assert_eq!(recovered.as_slice(), raw.as_slice());
+    assert!(
+        report.used_fallback,
+        "expected Stage-2 anti-miscorrection fallback to trigger"
+    );
+    assert_eq!(report.parity_recovered_lines, vec![4]);
 }
 
 #[test]

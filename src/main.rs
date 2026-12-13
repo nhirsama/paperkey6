@@ -9,7 +9,8 @@ use zeroize::Zeroizing;
 use paperkey6::armor::{ARMOR_PRIVATE_KEY, decode_maybe_armored, encode_armor};
 use paperkey6::error::{Error, Result};
 use paperkey6::format::{
-    Backup, BackupFormat, Base16Meta, decode_auto, decode_base16_to_raw, format_fpr_grouped,
+    Backup, BackupFormat, Base16Meta, RecoveryReport, decode_auto_with_report,
+    decode_base16_to_raw_with_report, format_fpr_grouped,
 };
 use paperkey6::openpgp::{
     ExtractOptions, extract_from_tsk, inspect_v6_secret_protection, restore_to_tsk,
@@ -52,6 +53,10 @@ enum Command {
         /// Allow extracting unencrypted secret keys (S2K usage 0)
         #[arg(long = "allow-unencrypted")]
         allow_unencrypted: bool,
+
+        /// Append K cross-line Reed-Solomon erasure parity lines (P01..PK) to base16 output
+        #[arg(long = "parity", value_name = "LINES", default_value_t = 0)]
+        parity: usize,
     },
 
     /// Reconstruct an OpenPGP v6 secret key by combining a public key and a PK6 backup
@@ -121,7 +126,13 @@ fn run(cli: Cli) -> Result<()> {
             primary_only,
             keys,
             allow_unencrypted,
+            parity,
         } => {
+            if parity > 0 && matches!(format, OutputFormatArg::Raw) {
+                return Err(Error::InvalidFormat(
+                    "--parity is only supported with --format base16".into(),
+                ));
+            }
             let input_bytes = read_input(input.as_deref())?;
             let tsk_bytes = Zeroizing::new(decode_maybe_armored(&input_bytes)?);
             let opts = ExtractOptions {
@@ -144,6 +155,7 @@ fn run(cli: Cli) -> Result<()> {
                 OutputFormatArg::Base16 => {
                     let meta = Base16Meta {
                         has_unencrypted: report.has_unencrypted,
+                        parity_lines: parity,
                     };
                     let text = backup.encode_base16(Some(&meta))?;
                     write_secret_output(output.as_deref(), text.as_bytes())?;
@@ -167,7 +179,8 @@ fn run(cli: Cli) -> Result<()> {
             let pub_bytes = decode_maybe_armored(&pub_input)?;
 
             let secret_input = read_input(secrets.as_deref())?;
-            let (backup, _detected_fmt) = decode_backup(&secret_input, input_format)?;
+            let (backup, _detected_fmt, recovery) = decode_backup(&secret_input, input_format)?;
+            emit_recovery_notes(&recovery);
 
             let (restored_bin, report) = restore_to_tsk(&pub_bytes, &backup)?;
 
@@ -197,7 +210,7 @@ fn run(cli: Cli) -> Result<()> {
             input_format,
         } => {
             let data = read_input(input.as_deref())?;
-            let (backup, detected_fmt) = decode_backup(&data, input_format)?;
+            let (backup, detected_fmt, recovery) = decode_backup(&data, input_format)?;
             let raw = backup.encode_raw()?;
 
             let fmt_name = match detected_fmt {
@@ -207,6 +220,9 @@ fn run(cli: Cli) -> Result<()> {
 
             println!("Format:      PK6 v1 ({fmt_name})");
             println!("Integrity:   OK (SHA-256 checksum verified)");
+            if !recovery.is_clean() {
+                println!("Recovery:    {}", format_recovery_summary(&recovery));
+            }
             println!("Payload:     {} bytes (raw)", raw.len());
             println!("Primary:     {}", format_fpr_grouped(&backup.primary_fpr));
             if let Some(sec) = &backup.primary_secret {
@@ -235,16 +251,68 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn decode_backup(input: &[u8], format: InputFormatArg) -> Result<(Backup, BackupFormat)> {
+fn decode_backup(
+    input: &[u8],
+    format: InputFormatArg,
+) -> Result<(Backup, BackupFormat, RecoveryReport)> {
     match format {
-        InputFormatArg::Auto => decode_auto(input),
-        InputFormatArg::Raw => Ok((Backup::decode_raw(input)?, BackupFormat::Raw)),
+        InputFormatArg::Auto => decode_auto_with_report(input),
+        InputFormatArg::Raw => Ok((
+            Backup::decode_raw(input)?,
+            BackupFormat::Raw,
+            RecoveryReport::default(),
+        )),
         InputFormatArg::Base16 => {
             let text = std::str::from_utf8(input)
                 .map_err(|_| Error::InvalidFormat("base16 input is not valid UTF-8".into()))?;
-            let raw = decode_base16_to_raw(text)?;
-            Ok((Backup::decode_raw(&raw)?, BackupFormat::Base16))
+            let (raw, report) = decode_base16_to_raw_with_report(text)?;
+            Ok((Backup::decode_raw(&raw)?, BackupFormat::Base16, report))
         }
+    }
+}
+
+fn format_recovery_summary(report: &RecoveryReport) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !report.byte_corrected_lines.is_empty() {
+        parts.push(format!(
+            "auto-corrected 1 byte on line(s) {}",
+            report.byte_corrected_lines.join(", ")
+        ));
+    }
+    if !report.erasure_recovered_lines.is_empty() {
+        let items: Vec<String> = report
+            .erasure_recovered_lines
+            .iter()
+            .map(|(l, c)| format!("{l} ({c} B)"))
+            .collect();
+        parts.push(format!(
+            "recovered '?' erasures on line(s) {}",
+            items.join(", ")
+        ));
+    }
+    if !report.parity_recovered_lines.is_empty() {
+        let items: Vec<String> = report
+            .parity_recovered_lines
+            .iter()
+            .map(|n| format!("{n:02}"))
+            .collect();
+        parts.push(format!(
+            "reconstructed missing/damaged line(s) {} via RS parity",
+            items.join(", ")
+        ));
+    }
+    if report.used_fallback {
+        parts.push("anti-miscorrection fallback".into());
+    }
+    parts.join("; ")
+}
+
+fn emit_recovery_notes(report: &RecoveryReport) {
+    if !report.is_clean() {
+        eprintln!(
+            "note: Reed-Solomon FEC repaired backup ({})",
+            format_recovery_summary(report)
+        );
     }
 }
 

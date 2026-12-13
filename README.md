@@ -28,8 +28,11 @@ cargo install --path .
 Reads ASCII Armor or binary OpenPGP v6 secret keys from a file or `stdin`. Unencrypted keys require `--allow-unencrypted`.
 
 ```sh
-# Human-readable base16 with per-line CRC-24 (default)
+# Human-readable base16 with per-line Reed-Solomon FEC (auto-corrects 1 byte or up to 3 '?' erasures/line)
 sq key export --cert <FPR> | paperkey6 extract -o backup.txt
+
+# Append K cross-line RS parity lines (P01..PK) to survive permanent loss of any K entire lines
+sq key export --cert <FPR> | paperkey6 extract --parity 4 -o backup.txt
 
 # Raw binary piped to other tools
 sq key export --cert <FPR> | paperkey6 extract -f raw | base64 -w0 | qrencode -t SVG -o backup.svg
@@ -51,7 +54,7 @@ paperkey6 restore --pubring pub.asc --secrets backup.txt -o secret.asc
 
 ### Inspect
 
-Verify line CRC-24 and SHA-256 checksums without the public key:
+Verify Reed-Solomon FEC and SHA-256 checksums without the public key:
 
 ```sh
 paperkey6 inspect backup.txt

@@ -91,20 +91,41 @@ Concatenating the data bytes from every data line in order produces the **exact 
 - When emitted, every data line has the form:
 
 ```text
-<line_number>: <hex_bytes>  <crc24>
+<line_number>: <hex_bytes>  <rs24>
 ```
 
 - `<line_number>` is a 1-based sequential decimal integer (`1, 2, 3, ...`, zero-padded to at least 2 digits when emitted, e.g., `01:`).
-- `<hex_bytes>` is one or more bytes encoded in hexadecimal (`0-9`, `A-F`), grouped into 2-byte (`XXXX`) clusters separated by spaces, up to 16 bytes per line.
-- `<crc24>` is the 6-hex-character OpenPGP CRC-24 (RFC 9580 §6.1: polynomial `0x1864CFB`, initial value `0xB704CE`) computed over **that line's raw data bytes only**.
+- `<hex_bytes>` is `L` bytes (`1 <= L <= 16` when emitted) encoded in hexadecimal (`0-9`, `A-F`), grouped into 2-byte (`XXXX`) clusters separated by spaces. During recovery, unreadable characters may be replaced with `?` (or `??` for a whole byte).
+- `<rs24>` is 3 systematic Reed-Solomon parity bytes (6 hex characters) forming a shortened **`RS(L + 3, L)`** codeword over **$\text{GF}(2^8)$** with primitive polynomial `0x11D` ($x^8 + x^4 + x^3 + x^2 + 1$) and generator $\alpha = 2$:
+  - Generator polynomial: $g(x) = (x - 1)(x - 2)(x - 4) = x^3 + \text{0x07}\,x^2 + \text{0x0E}\,x + \text{0x08}$.
+  - Codeword polynomial $C(x) = D(x) \cdot x^3 + P(x)$ satisfies $C(1) = C(2) = C(4) = 0$.
+  - Because `RS(L + 3, L)` is a systematic MDS code with minimum byte distance $d_{\min} = 4$:
+    - Any **1 unknown byte error** per line is auto-corrected in place.
+    - Any **2 unknown byte errors** per line are guaranteed to be detected as uncorrectable (zero miscorrection).
+    - Up to **3 marked byte erasures** (`??` or `?`) per line are recovered exactly.
+    - When the paper is undamaged, minimal recovery scripts may simply discard the trailing 3 bytes of each line and rely on the 64-bit SHA-256 checksum in `raw[8..16]`.
+
+### Optional Cross-Line Reed-Solomon Erasure Parity (`P01:`..`PK:`)
+
+To survive permanent loss of entire lines (water damage, creases, torn/burned paper), encoders MAY append $K$ systematic cross-line parity lines (`P01:`..`PK:`, case-insensitive `P`/`p` prefix), provided `N + K <= 255` where $N = \lceil \text{len}(\text{raw}) / 16 \rceil$:
+
+- Let $D_0, \dots, D_{N-1}$ be the 16-byte data rows (with the final row $D_{N-1}$ right-padded with `0x00` to 16 bytes for parity computation).
+- Using the Cauchy matrix over $\text{GF}(2^8)$ (`0x11D`) with $x_j = 255 - j$ and $y_r = r$:
+  $$P_j[c] = \bigoplus_{r=0}^{N-1} \text{gf\_mul}\big(\text{gf\_inv}((255 - j) \oplus r),\; D_r[c]\big), \quad 0 \le j < K,\; 0 \le c < 16$$
+- Each 16-byte parity row $P_j$ is emitted with its own per-line `RS(19, 16)` 3-byte suffix:
+  ```text
+  P01: <16 hex bytes>  <rs24>
+  ```
+- Every square submatrix of this Cauchy matrix is invertible (strictly MDS), allowing exact reconstruction of **any $K$ missing or damaged data lines** (including line `01` header and the final short line `N`, whose unpadded length is inferred from the PK6 v1 structure and verified by trailing zero-padding and the 64-bit SHA-256 checksum).
+- Decoders perform two-stage verification: if per-line auto-corrections fail global SHA-256 verification (e.g. a 3+ byte corrupted line hitting a rare 1/3462 single-line miscorrection), all single-line-repaired rows are downgraded to full-line erasures and reconstructed cleanly from `P01..PK`.
 
 ### Decoder Input Tolerance
 
 To make manual transcription and OCR recovery ergonomic without sacrificing integrity, decoders SHOULD accept three input styles automatically:
 
-1. **Unnumbered lines with per-line CRC-24** (`<hex_bytes> <crc24>`, no `<line_number>:`): verifies each line's CRC-24 and reports errors using the **1-based physical line number** in the input text.
-2. **Numbered lines** (`<line_number>: <hex_bytes> <crc24>`): verifies sequential line numbers, joins wrapped continuation lines that lack `:`, verifies each record's CRC-24, and reports errors by the **labeled line number**.
-3. **Unnumbered pure hex** (no `<line_number>:` and no per-line CRC-24, arbitrary line breaks): concatenates all hex digits across non-comment lines and verifies integrity via the 64-bit SHA-256 checksum in `raw[8..16]`.
+1. **Numbered lines** (`<line_number>: <hex_bytes> <rs24>`, with optional `P01:`..`PK:` parity lines): joins wrapped continuation lines lacking `:`, applies per-line `RS(L+3, L)` correction/erasure recovery and (when `P` lines are present) cross-line Cauchy RS reconstruction, and reports uncorrectable errors by the **labeled line number**.
+2. **Unnumbered lines with per-line `RS(L+3, L)`** (`<hex_bytes> <rs24>`, no `<line_number>:`): applies per-line RS verification/correction/erasure recovery and reports uncorrectable errors using the **1-based physical line number** in the input text.
+3. **Unnumbered pure hex** (no `<line_number>:` and no per-line RS suffix, arbitrary line breaks): concatenates all hex digits across non-comment lines and verifies integrity via the 64-bit SHA-256 checksum in `raw[8..16]`.
 
 ### Global 16-Byte Alignment (Emitter Convention)
 

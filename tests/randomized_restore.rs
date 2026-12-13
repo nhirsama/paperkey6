@@ -1,13 +1,16 @@
 mod common;
 
 use common::{make_aead_secret_tail, make_cfb_secret_tail, make_v6_pub_body};
-use paperkey6::crc24::crc24;
 use paperkey6::error::Error;
-use paperkey6::format::{Backup, BackupFormat, decode_auto, decode_base16_to_raw};
+use paperkey6::format::{
+    Backup, BackupFormat, Base16Meta, decode_auto, decode_base16_to_raw,
+    decode_base16_to_raw_with_report,
+};
 use paperkey6::openpgp::{
     ExtractOptions, TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY,
     encode_new_format_packet, extract_from_tsk, restore_to_tsk,
 };
+use paperkey6::rs::rs3_parity;
 
 const DEFAULT_SEED: u64 = 0x504B_3601_2026_1212;
 
@@ -216,14 +219,7 @@ fn join_with_random_endings(rng: &mut Rng, lines: &[String]) -> String {
     out
 }
 
-fn flip_one_hex_char(rng: &mut Rng, s: &str) -> String {
-    let hex_positions: Vec<usize> = s
-        .char_indices()
-        .filter(|(_, c)| c.is_ascii_hexdigit())
-        .map(|(i, _)| i)
-        .collect();
-    assert!(!hex_positions.is_empty());
-    let byte_idx = *rng.pick(&hex_positions);
+fn flip_hex_char_at(s: &str, byte_idx: usize) -> String {
     let orig = s[byte_idx..].chars().next().unwrap();
     let replacement = if orig.eq_ignore_ascii_case(&'F') {
         '0'
@@ -235,6 +231,30 @@ fn flip_one_hex_char(rng: &mut Rng, s: &str) -> String {
     let mut mutated = s.to_string();
     mutated.replace_range(byte_idx..byte_idx + 1, &replacement.to_string());
     mutated
+}
+
+fn flip_one_hex_char(rng: &mut Rng, s: &str) -> String {
+    let hex_positions: Vec<usize> = s
+        .char_indices()
+        .filter(|(_, c)| c.is_ascii_hexdigit())
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!hex_positions.is_empty());
+    let byte_idx = *rng.pick(&hex_positions);
+    flip_hex_char_at(s, byte_idx)
+}
+
+/// Flip one hex digit in two *distinct* byte slots (even hex-digit indices 0 and 2) so the line
+/// has a guaranteed 2-byte error (uncorrectable by per-line RS(L+3, L)).
+fn flip_two_distinct_bytes(s: &str) -> String {
+    let hex_positions: Vec<usize> = s
+        .char_indices()
+        .filter(|(_, c)| c.is_ascii_hexdigit())
+        .map(|(i, _)| i)
+        .collect();
+    assert!(hex_positions.len() >= 4);
+    let s1 = flip_hex_char_at(s, hex_positions[0]);
+    flip_hex_char_at(&s1, hex_positions[2])
 }
 
 // ---------------------------------------------------------------------------
@@ -266,12 +286,12 @@ fn randomized_mode2_unnumbered_restore_and_physical_line_error_localization() {
             let chunk = &raw[pos..pos + width];
             pos += width;
 
-            let mut hex_with_crc: String = chunk.iter().map(|b| format!("{b:02X}")).collect();
-            let c = crc24(chunk);
-            hex_with_crc.push_str(&format!("{c:06X}"));
+            let mut hex_with_rs: String = chunk.iter().map(|b| format!("{b:02X}")).collect();
+            let [p0, p1, p2] = rs3_parity(chunk);
+            hex_with_rs.push_str(&format!("{p0:02X}{p1:02X}{p2:02X}"));
 
             data_line_indices.push(lines.len());
-            lines.push(rng.mess_up_hex(&hex_with_crc));
+            lines.push(rng.mess_up_hex(&hex_with_rs));
 
             if rng.gen_bool(1, 3) {
                 rng.push_random_comments_and_blanks(&mut lines, 2);
@@ -291,17 +311,33 @@ fn randomized_mode2_unnumbered_restore_and_physical_line_error_localization() {
             "seed=0x{seed:016X} trial={trial}: restored TSK mismatch"
         );
 
-        // Now inject a single randomized typo into a random data line and verify the error
-        // pinpoints the EXACT 1-based physical input line number.
         if data_line_indices.len() >= 2 {
             let target_line_idx = *rng.pick(&data_line_indices);
             let expected_phys_line = target_line_idx + 1;
+
+            // 1. Single-byte typo on a random data line MUST auto-heal via per-line RS(L+3, L)!
+            let mut single_typo_lines = lines.clone();
+            single_typo_lines[target_line_idx] =
+                flip_one_hex_char(&mut rng, &single_typo_lines[target_line_idx]);
+            let healed_text = join_with_random_endings(&mut rng, &single_typo_lines);
+            let (healed_raw, rep) =
+                decode_base16_to_raw_with_report(&healed_text).unwrap_or_else(|e| {
+                    panic!("seed=0x{seed:016X} trial={trial}: Mode 2 1-byte heal failed: {e}")
+                });
+            assert_eq!(healed_raw.as_slice(), raw.as_slice());
+            assert_eq!(
+                rep.byte_corrected_lines,
+                vec![expected_phys_line.to_string()]
+            );
+
+            // 2. Uncorrectable tamper (2-byte error, odd length, or invalid char) MUST pinpoint
+            //    the EXACT 1-based physical input line number.
             let mut tampered_lines = lines.clone();
             match rng.gen_range(3) {
                 0 => {
-                    // Flip 1 hex digit (in data or CRC-24).
+                    // Flip 2 distinct bytes (guaranteed uncorrectable by per-line RS(L+3, L)).
                     tampered_lines[target_line_idx] =
-                        flip_one_hex_char(&mut rng, &tampered_lines[target_line_idx]);
+                        flip_two_distinct_bytes(&tampered_lines[target_line_idx]);
                 }
                 1 => {
                     // Drop 1 hex digit (odd length).
@@ -419,16 +455,160 @@ fn randomized_mode1_numbered_wrapped_restore_and_labeled_error() {
             "seed=0x{seed:016X} trial={trial}: Mode 1 restored TSK mismatch"
         );
 
-        // Tamper one hex char inside a random numbered record -> error must report its LABELED seq.
+        // 1. Single-byte typo inside a random numbered record MUST auto-heal via per-line RS!
         let (target_seq, first_idx) = *rng.pick(&record_first_phys_idx);
+        let mut healed_lines = lines.clone();
+        let (prefix, body) = healed_lines[first_idx].split_once(':').unwrap();
+        healed_lines[first_idx] = format!("{prefix}:{}", flip_one_hex_char(&mut rng, body));
+        let healed_text = join_with_random_endings(&mut rng, &healed_lines);
+        let (healed_raw, rep) =
+            decode_base16_to_raw_with_report(&healed_text).unwrap_or_else(|e| {
+                panic!("seed=0x{seed:016X} trial={trial}: Mode 1 1-byte heal failed: {e}")
+            });
+        assert_eq!(
+            healed_raw.as_slice(),
+            backup.encode_raw().unwrap().as_slice()
+        );
+        assert_eq!(rep.byte_corrected_lines, vec![format!("{target_seq:02}")]);
+
+        // 2. Tamper 2 distinct bytes in a random numbered record -> error must report LABELED seq.
         let mut tampered_lines = lines.clone();
-        let (prefix, body) = tampered_lines[first_idx].split_once(':').unwrap();
-        tampered_lines[first_idx] = format!("{prefix}:{}", flip_one_hex_char(&mut rng, body));
+        let (p2, b2) = tampered_lines[first_idx].split_once(':').unwrap();
+        let hex_in_first = b2.chars().filter(|c| c.is_ascii_hexdigit()).count();
+        if hex_in_first >= 4 {
+            tampered_lines[first_idx] = format!("{p2}:{}", flip_two_distinct_bytes(b2));
+        } else {
+            // Continuation line holds the rest of the record; flip 1 char on first + 1 on next.
+            tampered_lines[first_idx] = format!("{p2}:{}", flip_one_hex_char(&mut rng, b2));
+            tampered_lines[first_idx + 1] =
+                flip_one_hex_char(&mut rng, &tampered_lines[first_idx + 1]);
+        }
         let tampered_text = join_with_random_endings(&mut rng, &tampered_lines);
         let err = decode_base16_to_raw(&tampered_text).unwrap_err();
         assert!(
             matches!(err, Error::Base16LineError { line_number, .. } if line_number == target_seq),
             "seed=0x{seed:016X} trial={trial}: expected labeled line {target_seq}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn randomized_2d_rs_parity_erasure_and_typo_recovery() {
+    let (mut rng, seed) = Rng::from_env_or_default(0xE2D0);
+
+    for trial in 0..80usize {
+        let (tsk, tpk, allow_unencrypted) = random_v6_keypair(&mut rng);
+        let opts = ExtractOptions {
+            allow_unencrypted,
+            ..Default::default()
+        };
+        let (backup, _) = extract_from_tsk(&tsk, &opts).unwrap();
+        let raw = backup.encode_raw().unwrap();
+        let data_lines = raw.len().div_ceil(16);
+        let parity_count = (1 + rng.gen_range(8)).min(255 - data_lines);
+        let meta = Base16Meta {
+            has_unencrypted: allow_unencrypted,
+            parity_lines: parity_count,
+        };
+        let canonical = backup.encode_base16(Some(&meta)).unwrap();
+
+        let mut data_recs: Vec<(usize, String)> = Vec::new();
+        let mut parity_recs: Vec<(usize, String)> = Vec::new();
+        for line in canonical.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let (lbl, rest) = t.split_once(':').unwrap();
+            let hex: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+            if let Some(p) = lbl.strip_prefix('P') {
+                parity_recs.push((p.parse().unwrap(), hex));
+            } else {
+                data_recs.push((lbl.parse().unwrap(), hex));
+            }
+        }
+
+        // Choose total_lost_rows <= parity_count to destroy across data AND parity rows!
+        let total_lost = 1 + rng.gen_range(parity_count);
+        let mut lost_data: Vec<usize> = Vec::new();
+        let mut lost_parity: Vec<usize> = Vec::new();
+        for _ in 0..total_lost {
+            if rng.gen_bool(4, 5) || parity_recs.len() <= lost_parity.len() {
+                let seq = 1 + rng.gen_range(data_recs.len());
+                if !lost_data.contains(&seq) {
+                    lost_data.push(seq);
+                }
+            } else {
+                let pseq = 1 + rng.gen_range(parity_recs.len());
+                if !lost_parity.contains(&pseq) {
+                    lost_parity.push(pseq);
+                }
+            }
+        }
+
+        // Build damaged document:
+        // - Lost rows are either completely omitted OR mangled with 2-byte errors
+        // - Surviving rows randomly get 1-byte typos OR 1..=3 `??` byte erasures!
+        let mut out_lines: Vec<String> = Vec::new();
+        for &(seq, ref hex) in &data_recs {
+            if lost_data.contains(&seq) {
+                if rng.gen_bool(1, 2) {
+                    // Completely omitted (e.g. burned off the page).
+                    continue;
+                } else {
+                    // Present on page, but severely mangled (2-byte error).
+                    out_lines.push(format!("{seq:02}: {}", flip_two_distinct_bytes(hex)));
+                }
+            } else {
+                let mut mutated = hex.clone();
+                if rng.gen_bool(1, 5) {
+                    // 1-byte typo -> healed per-line!
+                    mutated = flip_one_hex_char(&mut rng, &mutated);
+                } else if rng.gen_bool(1, 5) && mutated.len() >= 10 {
+                    // 1..=3 byte erasures (`??` or single `?`) -> healed per-line!
+                    let num_bytes = mutated.len() / 2;
+                    let e = (1 + rng.gen_range(3)).min(num_bytes);
+                    let mut used = Vec::new();
+                    for _ in 0..e {
+                        let b = rng.gen_range(num_bytes);
+                        if !used.contains(&b) {
+                            used.push(b);
+                            let idx = b * 2;
+                            if rng.gen_bool(1, 3) {
+                                mutated.replace_range(idx..idx + 1, "?");
+                            } else {
+                                mutated.replace_range(idx..idx + 2, "??");
+                            }
+                        }
+                    }
+                }
+                out_lines.push(format!("{seq:02}: {}", rng.mess_up_hex(&mutated)));
+            }
+        }
+        for &(pseq, ref hex) in &parity_recs {
+            if lost_parity.contains(&pseq) {
+                continue;
+            }
+            let mut mutated = hex.clone();
+            if rng.gen_bool(1, 4) {
+                // Even a 1-byte typo on a parity line itself auto-heals!
+                mutated = flip_one_hex_char(&mut rng, &mutated);
+            }
+            out_lines.push(format!("P{pseq:02}: {}", rng.mess_up_hex(&mutated)));
+        }
+
+        let damaged_text = join_with_random_endings(&mut rng, &out_lines);
+        let (decoded, fmt) = decode_auto(damaged_text.as_bytes()).unwrap_or_else(|e| {
+            panic!(
+                "seed=0x{seed:016X} trial={trial} (data={data_lines} parity={parity_count} lost_data={lost_data:?} lost_parity={lost_parity:?}): 2D RS recovery failed: {e}"
+            )
+        });
+        assert_eq!(fmt, BackupFormat::Base16);
+        let (restored, _) = restore_to_tsk(&tpk, &decoded).unwrap();
+        assert_eq!(
+            restored.as_slice(),
+            tsk.as_slice(),
+            "seed=0x{seed:016X} trial={trial}: 2D RS restored TSK mismatch"
         );
     }
 }
