@@ -88,10 +88,25 @@ Given decoded `R` and the binary single-certificate public key (`TPK`):
    - **Ignorable** (Tag `10`, `12`, `21`, non-critical `40..63`): drop. Reject any other critical/non-certificate tag or multi-cert keyring.
 3. Confirm every `sec_j` was matched. Validate the resulting TSK with a full OpenPGP implementation (e.g., `sq`) because PK6 does not verify cryptographic signatures.
 
-**Complete Part 1 recovery script (Python 3, zero dependencies; `base16` + binary `TPK` -> binary `TSK`)**:
+**Complete Part 1 recovery script (Python 3, zero dependencies; `base16` + `.asc` or binary `TPK` -> binary `TSK`)**:
 
 ```python
-import hashlib, re, struct, sys
+import base64, hashlib, re, struct, sys
+
+def decode_openpgp(blob: bytes) -> bytes:
+    if not blob.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"-----BEGIN PGP "):
+        return blob
+    lines = blob.decode("utf-8-sig").splitlines()
+    start = next(i for i, l in enumerate(lines) if l.startswith("-----BEGIN PGP "))
+    body = next(i for i in range(start + 1, len(lines)) if not lines[i].strip()) + 1
+    b64 = []
+    for l in lines[body:]:
+        s = l.strip()
+        if s.startswith("-----END PGP "):
+            break
+        if s and not s.startswith("="):
+            b64.append(s)
+    return base64.b64decode("".join(b64))
 
 def parse_pk6_base16(text: str) -> bytes:
     chunks = []
@@ -137,7 +152,7 @@ for fpr in ([fprs[0]] if has_pri else []) + fprs[1:]:
 assert off == len(raw)
 
 out = bytearray()
-for tag, body, pkt in iter_packets(open(sys.argv[2], "rb").read()):
+for tag, body, pkt in iter_packets(decode_openpgp(open(sys.argv[2], "rb").read())):
     if tag == 6:
         assert v6_fpr(body) == fprs[0]
     if tag in (6, 14) and v6_fpr(body) in secs:
@@ -146,6 +161,13 @@ for tag, body, pkt in iter_packets(open(sys.argv[2], "rb").read()):
         out += pkt
 assert not secs, "unmatched secrets"
 open(sys.argv[3], "wb").write(out)
+```
+
+Usage (the output binary TSK can be imported directly without re-armoring):
+
+```sh
+python3 recover.py backup.txt pub.asc secret.pgp
+sq key import secret.pgp
 ```
 
 ---
@@ -205,3 +227,10 @@ P02: E6CA 6B4D F8FB A7DA 5D26 C714 FCF1 702F  BEBF8F
 - **Part 1 check**: strip the last 3 octets of `01..04` (ignore `P01`/`P02`) → 60-octet `R` with `T = 142A4F865DDCC58F`.
 - **Part 2 check**: flip `00 -> FF` on `02` and replace `1011 12` with `???? ??` on `03` → both lines recover cleanly.
 - **Part 3 check**: delete `01` and `04` (in addition to the Part 2 corruptions above) → `P01`/`P02` reconstruct the exact 60-octet `R`.
+
+**Intermediate debugging checkpoints** (for verifying custom Part 2 / Part 3 implementations step by step):
+
+- **$\text{GF}(2^8)$ (`0x11D`, $\alpha = 2$)**: $\alpha^8 = \text{0x1D}$, $\text{0x53} \cdot \text{0xCA} = \text{0x8F}$, $\text{0x53}^{-1} = \text{0x8C}$.
+- **Part 2 (`02` with `00 -> FF`)**: $(S_0, S_1, S_2) = (\text{0xFF}, \text{0x19}, \text{0xB2})$, $X = S_1 / S_0 = \text{0x2D} = \alpha^{18} \Rightarrow i = 19 - 1 - 18 = 0$.
+- **Part 2 (`03` with `1011 12 -> ???? ??`)**: $(S_0, S_1, S_2) = (\text{0x13}, \text{0x2B}, \text{0xB2})$ with $(X_0, X_1, X_2) = (\text{0x2D}, \text{0x98}, \text{0x4C})$.
+- **Part 3 ($\mathcal{E} = \{0, 3\}$, $\mathcal{P} = \{0, 1\}$)**: Cauchy $2 \times 2$ submatrix $M_{0,0} = \text{0xFD}$, $M_{0,3} = \text{0x7F}$, $M_{1,0} = \text{0x7E}$, $M_{1,3} = \text{0xFF}$ ($\det = \text{0x8F}$); for column $c = 0$, eliminating `02`/`03` yields $(y_0, y_1) = (\text{0xDA}, \text{0x45}) \Rightarrow (D_{0,0}, D_{3,0}) = (\text{0x50}, \text{0x00})$.

@@ -6,6 +6,8 @@ Extract and restore secret material from OpenPGP v6 (RFC 9580 / RFC 9980) keys f
 
 Public keys, user IDs, and signatures are stripped; only fingerprints and raw secret packets are kept. Works without decrypting the key.
 
+- **Format specification**: [SPEC.md](SPEC.md) ([简体中文](SPEC.zh-CN.md)) — self-contained paper output, zero-dependency Python 3 recovery script, and reference test vectors so backups remain restorable even without `paperkey6`.
+
 ## Size
 
 | Suite (v6) | Secret Key (Binary) | `paperkey6` (`raw`) | Ratio |
@@ -25,31 +27,29 @@ cargo install --path .
 
 ### Extract
 
-Reads ASCII Armor or binary OpenPGP v6 secret keys from a file or `stdin`. Unencrypted keys require `--allow-unencrypted`.
+Reads ASCII Armor or binary OpenPGP v6 secret keys from a file or `stdin`.
 
 ```sh
 # Human-readable base16 with per-line Reed-Solomon FEC (auto-corrects 1 byte or up to 3 '?' erasures/line)
-sq key export --cert <FPR> | paperkey6 extract -o backup.txt
+sq key export --cert <FPR> | paperkey6 extract
 
 # Append K cross-line RS parity lines (P01..PK) to survive permanent loss of any K entire lines
-sq key export --cert <FPR> | paperkey6 extract --parity 4 -o backup.txt
-
-# Raw binary piped to other tools
-sq key export --cert <FPR> | paperkey6 extract -f raw | base64 -w0 | qrencode -t SVG -o backup.svg
+sq key export --cert <FPR> | paperkey6 extract --parity 4
 
 # Primary key only, or specific keys by fingerprint prefix
-sq key export --cert <FPR> | paperkey6 extract --primary-only -o root.txt
-sq key export --cert <FPR> | paperkey6 extract --key <FPR1> --key <FPR2> -o subset.txt
+sq key export --cert <FPR> | paperkey6 extract --primary-only
+sq key export --cert <FPR> | paperkey6 extract --key <FPR1> --key <FPR2>
 ```
 
 ### Restore
 
-Combines a public key certificate (Armor or binary) with a PK6 backup (`base16` or `raw`, auto-detected). For damaged paper, replace illegible hex digits with `?` (or `??` per byte) for per-line recovery, or omit permanently lost lines when `P01..PK` parity rows are present (any subset of parity rows may be kept with its labels). Outputs RFC 9580 ASCII Armor by default (`--binary` for raw packets); `-o` refuses existing files and creates new files with mode `0600` on Unix.
+Combines a public key certificate (Armor or binary) with a PK6 backup from `stdin` or `--secrets`. For damaged paper, replace illegible hex digits with `?` (or `??` per byte) for per-line recovery, or omit permanently lost lines when `P01..PK` parity rows are present. Outputs RFC 9580 ASCII Armor by default (`--binary` for raw packets).
 
 `paperkey6` operates at the packet level without verifying cryptographic signatures; always validate the restored key with a full OpenPGP implementation (e.g., `sq key import`).
 
 ```sh
-paperkey6 restore --pubring pub.asc --secrets backup.txt -o secret.asc
+# Restore via stdin and import directly (or pass --secrets <FILE> for a transcribed backup)
+sq key export --cert <FPR> | paperkey6 extract | paperkey6 restore --pubring pub.asc | sq key import
 ```
 
 ### Inspect
@@ -57,10 +57,9 @@ paperkey6 restore --pubring pub.asc --secrets backup.txt -o secret.asc
 Verify Reed-Solomon FEC and SHA-256 checksums without the public key:
 
 ```sh
-paperkey6 inspect backup.txt
+sq key export --cert <FPR> | paperkey6 extract | paperkey6 inspect
 ```
 
-## Spec & License
+## License
 
-- Format specification: [SPEC.md](SPEC.md) ([简体中文](SPEC.zh-CN.md))
-- License: [MIT](LICENSE-MIT)
+[MIT](LICENSE-MIT)

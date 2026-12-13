@@ -88,10 +88,25 @@ R = H || T || FPR_0 || FPR_1 || ... || FPR_K || S_1 || ... || S_M
    - **可忽略包**（Tag `10`、`12`、`21` 及非关键包 `40..63`）：丢弃；其余关键包/非证书包或多证书 keyring 一律拒绝。
 3. 确认所有 `sec_j` 均已匹配。因 PK6 不验证密码学签名，还原后务必导入完整 OpenPGP 实现（如 `sq`）校验。
 
-**完整第 1 部分恢复脚本（Python 3，零第三方依赖；`base16` + 二进制 `TPK` -> 二进制 `TSK`）**：
+**完整第 1 部分恢复脚本（Python 3，零第三方依赖；`base16` + `.asc` 或二进制 `TPK` -> 二进制 `TSK`）**：
 
 ```python
-import hashlib, re, struct, sys
+import base64, hashlib, re, struct, sys
+
+def decode_openpgp(blob: bytes) -> bytes:
+    if not blob.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"-----BEGIN PGP "):
+        return blob
+    lines = blob.decode("utf-8-sig").splitlines()
+    start = next(i for i, l in enumerate(lines) if l.startswith("-----BEGIN PGP "))
+    body = next(i for i in range(start + 1, len(lines)) if not lines[i].strip()) + 1
+    b64 = []
+    for l in lines[body:]:
+        s = l.strip()
+        if s.startswith("-----END PGP "):
+            break
+        if s and not s.startswith("="):
+            b64.append(s)
+    return base64.b64decode("".join(b64))
 
 def parse_pk6_base16(text: str) -> bytes:
     chunks = []
@@ -137,7 +152,7 @@ for fpr in ([fprs[0]] if has_pri else []) + fprs[1:]:
 assert off == len(raw)
 
 out = bytearray()
-for tag, body, pkt in iter_packets(open(sys.argv[2], "rb").read()):
+for tag, body, pkt in iter_packets(decode_openpgp(open(sys.argv[2], "rb").read())):
     if tag == 6:
         assert v6_fpr(body) == fprs[0]
     if tag in (6, 14) and v6_fpr(body) in secs:
@@ -146,6 +161,13 @@ for tag, body, pkt in iter_packets(open(sys.argv[2], "rb").read()):
         out += pkt
 assert not secs, "unmatched secrets"
 open(sys.argv[3], "wb").write(out)
+```
+
+用法（生成的二进制 `TSK` 可直接导入，无需手动重新 Armor）：
+
+```sh
+python3 recover.py backup.txt pub.asc secret.pgp
+sq key import secret.pgp
 ```
 
 ---
@@ -205,3 +227,10 @@ P02: E6CA 6B4D F8FB A7DA 5D26 C714 FCF1 702F  BEBF8F
 - **第 1 部分自检**：忽略 `P01`/`P02`，去掉 `01..04` 每行末尾 3 字节 → 得 60 字节 `R` 且 `T = 142A4F865DDCC58F`。
 - **第 2 部分自检**：将 `02` 行首字节 `00` 改为 `FF`、将 `03` 行 `1011 12` 改为 `???? ??` → 两行均可精确还原。
 - **第 3 部分自检**：在上述基础上再删去 `01` 与 `04` 行 → 由 `P01`/`P02` 完整重建出上述 60 字节 `R`。
+
+**调试中间检查点**（用于独立实现第 2、3 部分时逐步对齐验证）：
+
+- **$\text{GF}(2^8)$（`0x11D`，$\alpha = 2$）**：$\alpha^8 = \text{0x1D}$，$\text{0x53} \cdot \text{0xCA} = \text{0x8F}$，$\text{0x53}^{-1} = \text{0x8C}$。
+- **第 2 部分（`02` 行 `00 -> FF`）**：$(S_0, S_1, S_2) = (\text{0xFF}, \text{0x19}, \text{0xB2})$，$X = S_1 / S_0 = \text{0x2D} = \alpha^{18} \Rightarrow i = 19 - 1 - 18 = 0$。
+- **第 2 部分（`03` 行 `1011 12 -> ???? ??`）**：$(S_0, S_1, S_2) = (\text{0x13}, \text{0x2B}, \text{0xB2})$，对应位置 $(X_0, X_1, X_2) = (\text{0x2D}, \text{0x98}, \text{0x4C})$。
+- **第 3 部分（$\mathcal{E} = \{0, 3\}$，$\mathcal{P} = \{0, 1\}$）**：Cauchy $2 \times 2$ 子阵 $M_{0,0} = \text{0xFD}$、$M_{0,3} = \text{0x7F}$、$M_{1,0} = \text{0x7E}$、$M_{1,3} = \text{0xFF}$（$\det = \text{0x8F}$）；对第 $c = 0$ 列消去 `02`/`03` 贡献后得 $(y_0, y_1) = (\text{0xDA}, \text{0x45}) \Rightarrow (D_{0,0}, D_{3,0}) = (\text{0x50}, \text{0x00})$。

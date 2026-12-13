@@ -6,6 +6,8 @@
 
 剥离公钥、User ID 和签名，仅保留指纹与原始私钥段，全程不解密私钥。
 
+- **格式规范**：[SPEC.zh-CN.md](SPEC.zh-CN.md)（[English](SPEC.md)）—— 纸面自带完整恢复规则，规范内附零依赖 Python 3 恢复脚本与参考测试向量，即使未来没有 `paperkey6` 也可独立还原。
+
 ## 体积对比
 
 | 密钥套件（v6） | 完整私钥（二进制） | `paperkey6`（`raw`） | 压缩比 |
@@ -25,31 +27,29 @@ cargo install --path .
 
 ### 提取（`extract`）
 
-从文件或 `stdin` 读取 OpenPGP v6 私钥（自动识别 Armor / 二进制）。明文私钥默认拒绝，需传 `--allow-unencrypted`。
+从文件或 `stdin` 读取 OpenPGP v6 私钥（自动识别 Armor / 二进制）。
 
 ```sh
-# 导出带每行 Reed-Solomon 前向纠错的 base16 文本（默认，每行自动纠 1 字节错或补最多 3 字节 '?' 缺失）
-sq key export --cert <FPR> | paperkey6 extract -o backup.txt
+# 输出带每行 Reed-Solomon 前向纠错的 base16 文本（默认，每行自动纠 1 字节错或补最多 3 字节 '?' 缺失）
+sq key export --cert <FPR> | paperkey6 extract
 
 # 额外附加 K 条跨行 RS 校验行（P01..PK），可无损恢复任意 K 整行永久损毁/缺失
-sq key export --cert <FPR> | paperkey6 extract --parity 4 -o backup.txt
-
-# 导出原始二进制（配合管道使用）
-sq key export --cert <FPR> | paperkey6 extract -f raw | base64 -w0 | qrencode -t SVG -o backup.svg
+sq key export --cert <FPR> | paperkey6 extract --parity 4
 
 # 仅提取主密钥，或按指纹前缀选择指定密钥
-sq key export --cert <FPR> | paperkey6 extract --primary-only -o root.txt
-sq key export --cert <FPR> | paperkey6 extract --key <FPR1> --key <FPR2> -o subset.txt
+sq key export --cert <FPR> | paperkey6 extract --primary-only
+sq key export --cert <FPR> | paperkey6 extract --key <FPR1> --key <FPR2>
 ```
 
 ### 还原（`restore`）
 
-结合公钥证书（Armor / 二进制）与 PK6 备份（自动识别 `base16` / `raw`）还原私钥。若纸张局部模糊，可用 `?`（整字节 `??`）占位触发行内还原；若附带了 `P01..PK` 跨行校验行（可保留任意子集与原编号），直接略去永久缺失的行即可自动重建。默认输出 RFC 9580 ASCII Armor（`--binary` 输出二进制）；`-o` 拒绝覆盖已有文件，Unix 下新建文件权限自动设为 `0600`。
+结合公钥证书（Armor / 二进制）与来自 `stdin` 或 `--secrets` 的 PK6 备份还原私钥。若纸张局部模糊，可用 `?`（整字节 `??`）占位触发行内还原；若附带了 `P01..PK` 跨行校验行，直接略去永久缺失的行即可自动重建。默认输出 RFC 9580 ASCII Armor（`--binary` 输出二进制）。
 
 `paperkey6` 仅作数据包级提取与还原，不验证密码学签名；还原后请使用完整的 OpenPGP 实现（如 `sq key import`）进行校验。
 
 ```sh
-paperkey6 restore --pubring pub.asc --secrets backup.txt -o secret.asc
+# 直接经管道还原并导入（也可通过 --secrets <FILE> 指定手录文件）
+sq key export --cert <FPR> | paperkey6 extract | paperkey6 restore --pubring pub.asc | sq key import
 ```
 
 ### 校验（`inspect`）
@@ -57,10 +57,9 @@ paperkey6 restore --pubring pub.asc --secrets backup.txt -o secret.asc
 无需公钥，直接校验逐行/跨行 Reed-Solomon 纠错码与整体 SHA-256 并查看包含的指纹：
 
 ```sh
-paperkey6 inspect backup.txt
+sq key export --cert <FPR> | paperkey6 extract | paperkey6 inspect
 ```
 
-## 规范与许可
+## 许可协议
 
-- 格式规范：[SPEC.zh-CN.md](SPEC.zh-CN.md)（[English](SPEC.md)）
-- 许可协议：[MIT](LICENSE-MIT)
+[MIT](LICENSE-MIT)
