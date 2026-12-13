@@ -1456,9 +1456,38 @@ fn base16_retry_recomputes_extent_trailing_p_magic_keys_and_label_width() {
     assert!(rep_ext.used_fallback);
     assert_eq!(rep_ext.parity_recovered_lines, vec![1]);
 
-    // 2. Trailing 'P' typo at the end of a data row right before the next row label.
-    let penult = n_lines - 1;
-    let penult_prefix = format!("{penult:02}:");
+    // 1b. Row 01 miscorrected (ByteCorrected) into actual_len + 3: must NOT abort parsing on the
+    //     valid final row with "missing RS suffix"; retry discards row 01 and recovers from P01.
+    let mut fake_plus3 = [0u8; 16];
+    fake_plus3[0..4].copy_from_slice(&MAGIC_V1);
+    fake_plus3[4] = 0x01;
+    fake_plus3[5] = 0x02;
+    let plus3_len = (raw.len() + 3) as u16;
+    fake_plus3[6..8].copy_from_slice(&plus3_len.to_be_bytes());
+    let [p3_0, p3_1, p3_2] = rs3_parity(&fake_plus3);
+    let mut miscorrected_plus3 = fake_plus3;
+    miscorrected_plus3[8] ^= 0x33;
+    let plus3_hex: String = miscorrected_plus3
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let fake_plus3_row01 = format!("01: {plus3_hex}  {p3_0:02X}{p3_1:02X}{p3_2:02X}");
+    let miscorrected_plus3_doc: String = b16_p1
+        .lines()
+        .map(|l| {
+            if l.starts_with("01:") {
+                format!("{fake_plus3_row01}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let (rec_p3, rep_p3) = decode_base16_to_raw_with_report(&miscorrected_plus3_doc).unwrap();
+    assert_eq!(rec_p3.as_slice(), raw.as_slice());
+    assert!(rep_p3.used_fallback);
+    assert_eq!(rep_p3.parity_recovered_lines, vec![1]);
+
+    // 2. Whitespace-invariant 'P' handling and typo 'P' inside parity body.
     let replace_last_char_with_p = |doc: &str, prefix: &str| -> String {
         doc.lines()
             .map(|l| {
@@ -1472,31 +1501,119 @@ fn base16_retry_recomputes_extent_trailing_p_magic_keys_and_label_width() {
             .collect()
     };
 
-    // 2a. Middle row ending in 'P' (no parity) -> pinpoints line 4 invalid hex 'P'.
+    // 2a. Middle row ending in 'P' (with or without newlines) -> pinpoints line 4 invalid hex 'P'.
     let mid_trailing_p = replace_last_char_with_p(&b16, "04:");
-    assert!(matches!(
-        decode_base16_to_raw(&mid_trailing_p),
-        Err(Error::Base16LineError {
-            line_number: 4,
-            ref reason
-        }) if reason.contains("'P'")
-    ));
+    let mid_trailing_p_joined: String = mid_trailing_p
+        .lines()
+        .filter(|l| !l.trim().starts_with('#') && !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("");
+    for variant in [&mid_trailing_p, &mid_trailing_p_joined] {
+        assert!(matches!(
+            decode_base16_to_raw(variant),
+            Err(Error::Base16LineError {
+                line_number: 4,
+                ref reason
+            }) if reason.contains("'P'")
+        ));
+    }
 
-    // 2b. Penultimate row ending in 'P' right before final row (no parity) -> pinpoints penult.
-    let penult_trailing_p = replace_last_char_with_p(&b16, &penult_prefix);
-    assert!(matches!(
-        decode_base16_to_raw(&penult_trailing_p),
-        Err(Error::Base16LineError {
-            line_number,
-            ref reason
-        }) if line_number == penult && reason.contains("'P'")
-    ));
+    // 2b. Whitespace inside 'P 01:' behaves identically to 'P01:', even if final data row dropped 1 digit.
+    let last_prefix_2b = format!("{n_lines:02}:");
+    let drop_one_with_spaced_p: String = b16_p1
+        .lines()
+        .map(|l| {
+            if l.starts_with(&last_prefix_2b) {
+                let trimmed = l.trim_end();
+                format!("{}\n", &trimmed[..trimmed.len() - 1])
+            } else if let Some(rest) = l.strip_prefix("P01:") {
+                format!("P 01:{rest}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let (rec_sp, rep_sp) = decode_base16_to_raw_with_report(&drop_one_with_spaced_p).unwrap();
+    assert_eq!(rec_sp.as_slice(), raw.as_slice());
+    assert_eq!(rep_sp.parity_recovered_lines, vec![n_lines]);
 
-    // 2c. Penultimate row ending in 'P' WITH parity -> P01 recovers the damaged row cleanly.
-    let penult_trailing_p_parity = replace_last_char_with_p(&b16_p1, &penult_prefix);
-    let (rec_tp, rep_tp) = decode_base16_to_raw_with_report(&penult_trailing_p_parity).unwrap();
-    assert_eq!(rec_tp.as_slice(), raw.as_slice());
-    assert_eq!(rep_tp.parity_recovered_lines, vec![penult]);
+    // 2c. Typo 'P' inside parity row body marks only that parity row damaged instead of aborting.
+    let parity_body_typo_p: String = b16_p2
+        .lines()
+        .map(|l| {
+            if let Some(rest) = l.strip_prefix("P01: ") {
+                let mut chars: Vec<char> = rest.chars().collect();
+                chars[0] = 'P';
+                format!("P01: {}\n", chars.into_iter().collect::<String>())
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let (rec_pp, rep_pp) = decode_base16_to_raw_with_report(&parity_body_typo_p).unwrap();
+    assert_eq!(rec_pp.as_slice(), raw.as_slice());
+    assert_eq!(rep_pp.damaged_parity_lines, vec![1]);
+    assert_eq!(rep_pp.usable_parity_lines, vec![2]);
+
+    // 2d. Unnumbered SPEC vector length collision: 60 bytes (003C) + 4*3 RS bytes = 72 bytes (0048).
+    //     Typoing 003C -> 0048 without line numbers must still auto-correct via row-1 RS, with or
+    //     without parity rows.
+    let spec_unnumbered = "\
+504B 3601 0100 0048 9963 C388 0614 7439  08C532
+0001 0203 0405 0607 0809 0A0B 0C0D 0E0F  B16DDC
+1011 1213 1415 1617 1819 1A1B 1C1D 1E1F  5E055B
+000A 00A1 A2A3 A4A5 A6A7 A8A9            8AB293
+";
+    let (rec_col, rep_col) = decode_base16_to_raw_with_report(spec_unnumbered).unwrap();
+    assert_eq!(rec_col.len(), 60);
+    assert_eq!(rep_col.byte_corrected_lines, vec!["1".to_string()]);
+    let spec_unnumbered_with_parity = format!(
+        "{spec_unnumbered}P01: 91FB DD7D 5C5F A18A 5081 09E7 3D30 C96C  60D4C1\nP02: E6CA 6B4D F8FB A720 E079 04DA EC21 370F  80C67A\n"
+    );
+    let (rec_col_p, rep_col_p) =
+        decode_base16_to_raw_with_report(&spec_unnumbered_with_parity).unwrap();
+    assert_eq!(rec_col_p, rec_col);
+    assert_eq!(rep_col_p.byte_corrected_lines, vec!["1".to_string()]);
+
+    // 2e. Unnumbered physical line numbers are preserved identically with and without parity.
+    let unnumbered_row2_bad_no_parity = "\
+# comment 1
+# comment 2
+
+504B 3601 0100 003C 9963 C388 0614 7439  08C532
+FFFE 0203 0405 0607 0809 0A0B 0C0D 0E0F  B16DDC
+1011 1213 1415 1617 1819 1A1B 1C1D 1E1F  5E055B
+000A 00A1 A2A3 A4A5 A6A7 A8A9            8AB293
+";
+    let err_no_p = decode_base16_to_raw(unnumbered_row2_bad_no_parity).unwrap_err();
+    assert!(matches!(
+        err_no_p,
+        Error::Base16LineError { line_number: 5, .. }
+    ));
+    let unnumbered_row2_bad_with_p1 = format!(
+        "{unnumbered_row2_bad_no_parity}P01: 91FB DD7D 5C5F A18A 5081 09E7 3D30 C96C  60D4C1\n"
+    );
+    let (rec_phys, rep_phys) =
+        decode_base16_to_raw_with_report(&unnumbered_row2_bad_with_p1).unwrap();
+    assert_eq!(rec_phys.len(), 60);
+    assert_eq!(rep_phys.data_label_width, 0);
+    assert_eq!(rep_phys.parity_recovered_lines, vec![5]);
+    // Also when recovery fails (2 damaged rows, 1 parity), line_number is still physical line 5!
+    let unnumbered_two_bad_with_p1 = "\
+# comment 1
+# comment 2
+
+504B 3601 0100 003C 9963 C388 0614 7439  08C532
+FFFE 0203 0405 0607 0809 0A0B 0C0D 0E0F  B16DDC
+FFFE 1213 1415 1617 1819 1A1B 1C1D 1E1F  5E055B
+000A 00A1 A2A3 A4A5 A6A7 A8A9            8AB293
+P01: 91FB DD7D 5C5F A18A 5081 09E7 3D30 C96C  60D4C1
+";
+    let err_with_p = decode_base16_to_raw(unnumbered_two_bad_with_p1).unwrap_err();
+    assert!(
+        matches!(err_with_p, Error::Base16LineError { line_number: 5, ref reason } if reason.contains("line 5:") && reason.contains("line 6:")),
+        "expected physical lines 5 and 6, got: {err_with_p}"
+    );
 
     // 3. Non-PK6 random hex with nonzero bytes [6..8] is rejected as invalid magic, not missing tail.
     let mut bad_magic_doc = String::new();

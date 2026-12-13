@@ -809,4 +809,34 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
         out_p01_rep.contains("2 cross-line parity lines (P01, P02; survives any 2 lost lines)"),
         "stdout: {out_p01_rep}"
     );
+
+    // 9. Single 3-digit parity line P001 with 1-byte erasure -> both Recovery and Redundancy use P001.
+    let p001_only: String = b16_p2
+        .lines()
+        .filter(|l| !l.starts_with("P02:"))
+        .map(|l| {
+            if let Some(rest) = l.strip_prefix("P01:") {
+                let mut s = format!("P001:{rest}");
+                s.replace_range(6..8, "??");
+                format!("{s}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let insp_p001 = run_paperkey6(&["inspect"], Some(p001_only.as_bytes()));
+    assert!(
+        insp_p001.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&insp_p001.stderr)
+    );
+    let out_p001 = String::from_utf8_lossy(&insp_p001.stdout);
+    assert!(
+        out_p001.contains("Recovery:    recovered '?' erasures on line(s) P001 (1 B)"),
+        "stdout: {out_p001}"
+    );
+    assert!(
+        out_p001.contains("1 cross-line parity line (P001; survives any 1 lost line)"),
+        "stdout: {out_p001}"
+    );
 }

@@ -10,7 +10,7 @@ use paperkey6::armor::{ARMOR_PRIVATE_KEY, decode_maybe_armored, encode_armor};
 use paperkey6::error::{Error, Result};
 use paperkey6::format::{
     Backup, BackupFormat, Base16Meta, RecoveryReport, decode_auto_with_report,
-    decode_base16_to_raw_with_report, format_fpr_grouped, format_parity_index_list,
+    decode_base16_to_raw_with_report, format_fpr_grouped, format_parity_index_list_with_width,
 };
 use paperkey6::openpgp::{
     ExtractOptions, extract_from_tsk, inspect_v6_secret_protection, restore_to_tsk,
@@ -295,11 +295,17 @@ fn format_recovery_summary(report: &RecoveryReport) -> String {
         ));
     }
     if !report.parity_recovered_lines.is_empty() {
-        let w = report.data_label_width.max(2);
+        let w = report.data_label_width;
         let items: Vec<String> = report
             .parity_recovered_lines
             .iter()
-            .map(|n| format!("{n:0w$}"))
+            .map(|n| {
+                if w == 0 {
+                    format!("{n}")
+                } else {
+                    format!("{n:0w$}")
+                }
+            })
             .collect();
         parts.push(format!(
             "reconstructed missing/damaged line(s) {} via RS parity",
@@ -333,10 +339,11 @@ fn format_redundancy_summary(format: BackupFormat, report: &RecoveryReport) -> S
                 };
             }
 
+            let p_w = report.parity_label_width.max(2);
             let bad_suffix = if damaged > 0 {
                 let note = format!(
                     "{damaged} damaged: {}",
-                    format_parity_index_list(&report.damaged_parity_lines)
+                    format_parity_index_list_with_width(&report.damaged_parity_lines, p_w)
                 );
                 if usable == 0 {
                     return format!("{local}; 0 usable cross-line parity lines ({note})");
@@ -346,7 +353,7 @@ fn format_redundancy_summary(format: BackupFormat, report: &RecoveryReport) -> S
                 String::new()
             };
 
-            let usable_list = format_parity_index_list(&report.usable_parity_lines);
+            let usable_list = format_parity_index_list_with_width(&report.usable_parity_lines, p_w);
             let used = report.parity_recovered_lines.len();
             let spare = usable.saturating_sub(used);
             let line_word = if usable == 1 { "line" } else { "lines" };
