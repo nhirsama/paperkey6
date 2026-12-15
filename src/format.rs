@@ -271,10 +271,24 @@ impl Backup {
             )));
         }
 
+        const PAPER_WIDTH: usize = 80;
+        const DATA_COL_WIDTH: usize = 39;
+
         let seq_width = label_width(total_data_lines);
+        let p_width = label_width(parity_lines);
+        let label_col_width = if parity_lines > 0 {
+            seq_width.max(1 + p_width)
+        } else {
+            seq_width
+        };
+        // Center the key block within PAPER_WIDTH columns ("<label>: <39 hex>  <6 RS>").
+        let key_line_width = label_col_width + 2 + DATA_COL_WIDTH + 2 + 6;
+        let indent = " ".repeat(PAPER_WIDTH.saturating_sub(key_line_width) / 2);
 
         let mut out = Zeroizing::new(String::with_capacity(
-            (raw.len() + parity_lines * 16) * 4 + 512,
+            (raw.len() + parity_lines * 16) * 4
+                + (total_data_lines + parity_lines + 8) * indent.len()
+                + 512,
         ));
 
         let primary_desc = if has_primary {
@@ -289,7 +303,6 @@ impl Backup {
         };
 
         let last_data_label = format!("{total_data_lines:0seq_width$}");
-        let p_width = label_width(parity_lines);
 
         let _ = writeln!(
             out,
@@ -356,34 +369,62 @@ impl Backup {
 
         let mut line_no = 1usize;
 
-        let _ = writeln!(out, "# Header (16 octets)");
-        write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), header_slice);
+        let _ = writeln!(out, "{indent}# Header (16 octets)");
+        write_base16_line(
+            &mut out,
+            &indent,
+            label_col_width,
+            &format!("{line_no:0seq_width$}"),
+            header_slice,
+        );
         line_no += 1;
 
         let _ = writeln!(out);
-        let _ = writeln!(out, "# Primary Fingerprint (32 octets)");
+        let _ = writeln!(out, "{indent}# Primary Fingerprint (32 octets)");
         for chunk in primary_fpr_slice.chunks(16) {
-            write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), chunk);
+            write_base16_line(
+                &mut out,
+                &indent,
+                label_col_width,
+                &format!("{line_no:0seq_width$}"),
+                chunk,
+            );
             line_no += 1;
         }
 
         for idx in 0..subkey_count {
             let start = subkeys_fpr_start + idx * 32;
             let _ = writeln!(out);
-            let _ = writeln!(out, "# Subkey {} Fingerprint (32 octets)", idx + 1);
+            let _ = writeln!(out, "{indent}# Subkey {} Fingerprint (32 octets)", idx + 1);
             for chunk in raw[start..start + 32].chunks(16) {
-                write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), chunk);
+                write_base16_line(
+                    &mut out,
+                    &indent,
+                    label_col_width,
+                    &format!("{line_no:0seq_width$}"),
+                    chunk,
+                );
                 line_no += 1;
             }
         }
 
         let _ = writeln!(out);
-        let _ = writeln!(out, "# Secret Key Data ({} octets)", secrets_slice.len());
+        let _ = writeln!(
+            out,
+            "{indent}# Secret Key Data ({} octets)",
+            secrets_slice.len()
+        );
         for (idx, chunk) in secrets_slice.chunks(16).enumerate() {
             if idx > 0 && idx % 4 == 0 {
                 let _ = writeln!(out);
             }
-            write_base16_line(&mut out, &format!("{line_no:0seq_width$}"), chunk);
+            write_base16_line(
+                &mut out,
+                &indent,
+                label_col_width,
+                &format!("{line_no:0seq_width$}"),
+                chunk,
+            );
             line_no += 1;
         }
 
@@ -400,7 +441,7 @@ impl Backup {
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "# Cross-line RS Parity (recovers any {parity_lines} lost {lost_word})"
+                "{indent}# Cross-line RS Parity (recovers any {parity_lines} lost {lost_word})"
             );
             for j in 0..parity_lines {
                 if j > 0 && j % 4 == 0 {
@@ -408,7 +449,7 @@ impl Backup {
                 }
                 let p_row = rs_encode_parity_row(&data_rows, j);
                 let label = format!("P{:0p_width$}", j + 1);
-                write_base16_line(&mut out, &label, &p_row);
+                write_base16_line(&mut out, &indent, label_col_width, &label, &p_row);
             }
         }
 
@@ -1864,7 +1905,13 @@ pub fn format_fpr_grouped(fpr: &[u8; 32]) -> String {
     s
 }
 
-fn write_base16_line(out: &mut String, label: &str, bytes: &[u8]) {
+fn write_base16_line(
+    out: &mut String,
+    indent: &str,
+    label_col_width: usize,
+    label: &str,
+    bytes: &[u8],
+) {
     // 16 bytes formatted in 2-byte groups = 8 groups * 4 chars + 7 spaces = 39 chars.
     const DATA_COL_WIDTH: usize = 39;
 
@@ -1879,7 +1926,7 @@ fn write_base16_line(out: &mut String, label: &str, bytes: &[u8]) {
     let [p0, p1, p2] = rs3_parity(bytes);
     let _ = writeln!(
         out,
-        "{label}: {hex_col:<DATA_COL_WIDTH$}  {p0:02X}{p1:02X}{p2:02X}"
+        "{indent}{label:>label_col_width$}: {hex_col:<DATA_COL_WIDTH$}  {p0:02X}{p1:02X}{p2:02X}"
     );
 }
 
@@ -2035,7 +2082,7 @@ mod tests {
         let b16 = backup.encode_base16(None).unwrap();
         let dropped: String = b16
             .lines()
-            .filter(|l| !l.starts_with("03:"))
+            .filter(|l| !l.trim_start().starts_with("03:"))
             .map(|l| format!("{l}\n"))
             .collect();
         let err = decode_base16_to_raw(&dropped).unwrap_err();
@@ -2059,7 +2106,8 @@ mod tests {
         let damaged: String = b16
             .lines()
             .filter(|l| {
-                !l.starts_with("01:") && !l.starts_with("04:") && !l.starts_with(&last_prefix)
+                let s = l.trim_start();
+                !s.starts_with("01:") && !s.starts_with("04:") && !s.starts_with(&last_prefix)
             })
             .map(|l| format!("{l}\n"))
             .collect();
@@ -2093,18 +2141,70 @@ mod tests {
         assert!(!b16.contains("UNENCRYPTED"));
 
         let lines: Vec<&str> = b16.lines().collect();
-        let l07_idx = lines.iter().position(|l| l.starts_with("07:")).unwrap();
+        let l07_idx = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("07:"))
+            .unwrap();
         assert_eq!(lines[l07_idx + 1], "");
-        assert!(lines[l07_idx + 2].starts_with("08:"));
+        assert!(lines[l07_idx + 2].trim_start().starts_with("08:"));
 
-        let p04_idx = lines.iter().position(|l| l.starts_with("P04:")).unwrap();
+        let p04_idx = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("P04:"))
+            .unwrap();
         assert_eq!(lines[p04_idx + 1], "");
-        assert!(lines[p04_idx + 2].starts_with("P05:"));
+        assert!(lines[p04_idx + 2].trim_start().starts_with("P05:"));
 
         // Ensure chunked output round-trips cleanly.
         let (decoded_raw, report) = decode_base16_to_raw_with_report(&b16).unwrap();
         assert!(report.is_clean());
         assert_eq!(&*decoded_raw, &*backup.encode_raw().unwrap());
+    }
+
+    #[test]
+    fn test_base16_centers_key_block_and_aligns_colons() {
+        let backup = sample_backup();
+
+        // Without parity: 51-col data lines centered within 80 cols -> 14 leading spaces.
+        let plain = backup.encode_base16(None).unwrap();
+        let hdr_comment = plain
+            .lines()
+            .find(|l| l.trim_start() == "# Header (16 octets)")
+            .unwrap();
+        let row01 = plain
+            .lines()
+            .find(|l| l.trim_start().starts_with("01:"))
+            .unwrap();
+        assert_eq!(hdr_comment.len() - hdr_comment.trim_start().len(), 14);
+        assert_eq!(row01.len() - row01.trim_start().len(), 14);
+        assert_eq!(row01.len(), 14 + 51);
+        assert!(plain.lines().all(|l| l.len() <= 80));
+
+        // With parity: 52-col key block centered within 80 cols -> 14 leading spaces,
+        // and data labels right-aligned so ':' lines up vertically with 'P01:'.
+        let meta = Base16Meta {
+            has_unencrypted: false,
+            parity_lines: 4,
+        };
+        let with_p = backup.encode_base16(Some(&meta)).unwrap();
+        let p_hdr_comment = with_p
+            .lines()
+            .find(|l| l.trim_start() == "# Header (16 octets)")
+            .unwrap();
+        let p_row01 = with_p
+            .lines()
+            .find(|l| l.trim_start().starts_with("01:"))
+            .unwrap();
+        let p_row_p01 = with_p
+            .lines()
+            .find(|l| l.trim_start().starts_with("P01:"))
+            .unwrap();
+        assert_eq!(p_hdr_comment.len() - p_hdr_comment.trim_start().len(), 14);
+        assert_eq!(p_row_p01.len() - p_row_p01.trim_start().len(), 14);
+        assert_eq!(p_row01.find(':'), p_row_p01.find(':'));
+        assert_eq!(p_row01.len(), 14 + 52);
+        assert_eq!(p_row_p01.len(), 14 + 52);
+        assert!(with_p.lines().all(|l| l.len() <= 80));
     }
 
     #[test]

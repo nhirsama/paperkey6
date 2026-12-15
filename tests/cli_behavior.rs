@@ -262,8 +262,11 @@ fn cli_inspect_reports_exact_errors_on_corrupted_backups() {
 
     // 1-byte typo on line 02 auto-corrects via per-line RS(L+3, L) and reports Recovery in inspect!
     let mut lines_1b: Vec<String> = b16.lines().map(ToString::to_string).collect();
-    let line2_idx = lines_1b.iter().position(|l| l.starts_with("02:")).unwrap();
-    let mut l2_1b = lines_1b[line2_idx].clone();
+    let line2_idx = lines_1b
+        .iter()
+        .position(|l| l.trim_start().starts_with("02:"))
+        .unwrap();
+    let mut l2_1b = lines_1b[line2_idx].trim_start().to_string();
     let repl1 = if &l2_1b[4..5] == "0" { "1" } else { "0" };
     l2_1b.replace_range(4..5, repl1);
     lines_1b[line2_idx] = l2_1b;
@@ -278,7 +281,7 @@ fn cli_inspect_reports_exact_errors_on_corrupted_backups() {
 
     // 2-byte tamper on line 02 -> inspect must fail and mention line 2 + Reed-Solomon.
     let mut lines_2b: Vec<String> = b16.lines().map(ToString::to_string).collect();
-    let mut l2_2b = lines_2b[line2_idx].clone();
+    let mut l2_2b = lines_2b[line2_idx].trim_start().to_string();
     let r1 = if &l2_2b[4..5] == "0" { "1" } else { "0" };
     let r2 = if &l2_2b[6..7] == "0" { "1" } else { "0" };
     l2_2b.replace_range(4..5, r1);
@@ -592,14 +595,18 @@ fn cli_extract_parity_and_damaged_paper_restore() {
     // - Introduce 3 unreadable bytes (`???? ?1`) on line 04 (healed per-line!)
     let damaged: String = b16
         .lines()
-        .filter(|l| !l.starts_with("01:") && !l.starts_with("03:"))
+        .filter(|l| {
+            let s = l.trim_start();
+            !s.starts_with("01:") && !s.starts_with("03:")
+        })
         .map(|l| {
-            if l.starts_with("05:") {
+            let s = l.trim_start();
+            if s.starts_with("05:") {
                 "05: DEAD BEEF DEAD BEEF DEAD BEEF DEAD BEEF  000000".to_string()
-            } else if l.starts_with("04:") {
-                let mut s = l.to_string();
-                s.replace_range(4..8, "????");
-                s
+            } else if s.starts_with("04:") {
+                let mut m = s.to_string();
+                m.replace_range(4..8, "????");
+                m
             } else {
                 l.to_string()
             }
@@ -688,9 +695,12 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
     // 5. Lose 2 data lines + damage P02 -> 3 usable parity lines (P01, P03, P04; 2 used, 1 spare remaining).
     let partial_damage: String = b16_p4
         .lines()
-        .filter(|l| !l.starts_with("01:") && !l.starts_with("03:"))
+        .filter(|l| {
+            let s = l.trim_start();
+            !s.starts_with("01:") && !s.starts_with("03:")
+        })
         .map(|l| {
-            if l.starts_with("P02:") {
+            if l.trim_start().starts_with("P02:") {
                 "P02: 0000 0000 0000 0000 0000 0000 0000 0000  123456"
             } else {
                 l
@@ -716,11 +726,12 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
     let too_many_lost: String = b16_p4
         .lines()
         .filter(|l| {
-            !l.starts_with("01:")
-                && !l.starts_with("02:")
-                && !l.starts_with("03:")
-                && !l.starts_with("04:")
-                && !l.starts_with("05:")
+            let s = l.trim_start();
+            !s.starts_with("01:")
+                && !s.starts_with("02:")
+                && !s.starts_with("03:")
+                && !s.starts_with("04:")
+                && !s.starts_with("05:")
         })
         .map(|l| format!("{l}\n"))
         .collect();
@@ -745,22 +756,19 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
         String::from_utf8(run_paperkey6(&["extract", "--parity", "2"], Some(&tsk)).stdout).unwrap();
     let p01_body = b16_p2
         .lines()
-        .find(|l| l.starts_with("P01:"))
-        .unwrap()
-        .strip_prefix("P01:")
+        .find_map(|l| l.trim_start().strip_prefix("P01:"))
         .unwrap();
     let p02_body = b16_p2
         .lines()
-        .find(|l| l.starts_with("P02:"))
-        .unwrap()
-        .strip_prefix("P02:")
+        .find_map(|l| l.trim_start().strip_prefix("P02:"))
         .unwrap();
     let swapped_p2: String = b16_p2
         .lines()
         .map(|l| {
-            if l.starts_with("P01:") {
+            let s = l.trim_start();
+            if s.starts_with("P01:") {
                 format!("P01:{p02_body}\n")
-            } else if l.starts_with("P02:") {
+            } else if s.starts_with("P02:") {
                 format!("P02:{p01_body}\n")
             } else {
                 format!("{l}\n")
@@ -775,7 +783,7 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
 
     let swapped_and_lost: String = swapped_p2
         .lines()
-        .filter(|l| !l.starts_with("02:"))
+        .filter(|l| !l.trim_start().starts_with("02:"))
         .map(|l| format!("{l}\n"))
         .collect();
     let insp_swapped_lost = run_paperkey6(&["inspect"], Some(swapped_and_lost.as_bytes()));
@@ -785,10 +793,11 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
     let p01_erased: String = b16_p2
         .lines()
         .map(|l| {
-            if l.starts_with("P01:") {
-                let mut s = l.to_string();
-                s.replace_range(5..7, "??");
-                format!("{s}\n")
+            let s = l.trim_start();
+            if s.starts_with("P01:") {
+                let mut m = s.to_string();
+                m.replace_range(5..7, "??");
+                format!("{m}\n")
             } else {
                 format!("{l}\n")
             }
@@ -813,9 +822,9 @@ fn cli_inspect_displays_redundancy_and_parity_gap_diagnostics() {
     // 9. Single 3-digit parity line P001 with 1-byte erasure -> both Recovery and Redundancy use P001.
     let p001_only: String = b16_p2
         .lines()
-        .filter(|l| !l.starts_with("P02:"))
+        .filter(|l| !l.trim_start().starts_with("P02:"))
         .map(|l| {
-            if let Some(rest) = l.strip_prefix("P01:") {
+            if let Some(rest) = l.trim_start().strip_prefix("P01:") {
                 let mut s = format!("P001:{rest}");
                 s.replace_range(6..8, "??");
                 format!("{s}\n")

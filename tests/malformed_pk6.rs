@@ -140,6 +140,7 @@ fn base16_label_width_follows_total_data_rows() {
         let raw = backup.encode_raw().unwrap();
         let mut lines = paper
             .lines()
+            .map(str::trim_start)
             .filter(|line| line.starts_with(|ch: char| ch.is_ascii_digit()));
         assert!(lines.next().unwrap().starts_with(first));
         assert!(lines.next_back().unwrap().starts_with(last));
@@ -313,7 +314,7 @@ fn base16_rejects_line_syntax_and_sequence_errors() {
     for line in valid.lines() {
         dup_lines.push_str(line);
         dup_lines.push('\n');
-        if line.starts_with("02:") {
+        if line.trim_start().starts_with("02:") {
             dup_lines.push_str(line);
             dup_lines.push('\n');
         }
@@ -325,8 +326,14 @@ fn base16_rejects_line_syntax_and_sequence_errors() {
 
     // Swapped lines 02 and 03 (even if their CRC-24s are individually valid!).
     let mut lines: Vec<&str> = valid.lines().collect();
-    let idx2 = lines.iter().position(|l| l.starts_with("02:")).unwrap();
-    let idx3 = lines.iter().position(|l| l.starts_with("03:")).unwrap();
+    let idx2 = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("02:"))
+        .unwrap();
+    let idx3 = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("03:"))
+        .unwrap();
     lines.swap(idx2, idx3);
     let swapped = lines.join("\n");
     assert!(matches!(
@@ -338,20 +345,17 @@ fn base16_rejects_line_syntax_and_sequence_errors() {
     let mut renumbered = String::new();
     let l2_body = valid
         .lines()
-        .find(|l| l.starts_with("02:"))
-        .unwrap()
-        .strip_prefix("02:")
+        .find_map(|l| l.trim_start().strip_prefix("02:"))
         .unwrap();
     let l3_body = valid
         .lines()
-        .find(|l| l.starts_with("03:"))
-        .unwrap()
-        .strip_prefix("03:")
+        .find_map(|l| l.trim_start().strip_prefix("03:"))
         .unwrap();
     for line in valid.lines() {
-        if line.starts_with("02:") {
+        let s = line.trim_start();
+        if s.starts_with("02:") {
             renumbered.push_str(&format!("02:{l3_body}\n"));
-        } else if line.starts_with("03:") {
+        } else if s.starts_with("03:") {
             renumbered.push_str(&format!("03:{l2_body}\n"));
         } else {
             renumbered.push_str(line);
@@ -365,21 +369,18 @@ fn base16_rejects_line_syntax_and_sequence_errors() {
     let d_valid = distinct_backup.encode_base16(None).unwrap();
     let d_l2 = d_valid
         .lines()
-        .find(|l| l.starts_with("02:"))
-        .unwrap()
-        .strip_prefix("02:")
+        .find_map(|l| l.trim_start().strip_prefix("02:"))
         .unwrap();
     let d_l3 = d_valid
         .lines()
-        .find(|l| l.starts_with("03:"))
-        .unwrap()
-        .strip_prefix("03:")
+        .find_map(|l| l.trim_start().strip_prefix("03:"))
         .unwrap();
     let mut d_swapped = String::new();
     for line in d_valid.lines() {
-        if line.starts_with("02:") {
+        let s = line.trim_start();
+        if s.starts_with("02:") {
             d_swapped.push_str(&format!("02:{d_l3}\n"));
-        } else if line.starts_with("03:") {
+        } else if s.starts_with("03:") {
             d_swapped.push_str(&format!("03:{d_l2}\n"));
         } else {
             d_swapped.push_str(line);
@@ -649,7 +650,10 @@ fn base16_parity_rejects_too_many_missing_lines_and_handles_stage2_fallback() {
     // Dropping 3 data lines with only 2 parity lines must fail cleanly.
     let dropped3: String = b16
         .lines()
-        .filter(|l| !l.starts_with("01:") && !l.starts_with("02:") && !l.starts_with("03:"))
+        .filter(|l| {
+            let s = l.trim_start();
+            !s.starts_with("01:") && !s.starts_with("02:") && !s.starts_with("03:")
+        })
         .map(|l| format!("{l}\n"))
         .collect();
     assert!(matches!(
@@ -672,7 +676,7 @@ fn base16_parity_rejects_too_many_missing_lines_and_handles_stage2_fallback() {
     let miscorrected_input: String = b16
         .lines()
         .map(|l| {
-            if l.starts_with("04:") {
+            if l.trim_start().starts_with("04:") {
                 fake_line04.as_str()
             } else {
                 l
@@ -699,7 +703,7 @@ fn base16_mode1_supports_wrapped_continuation_lines() {
     // Wrap numbered line 02 across three physical lines (splitting data and CRC-24).
     let mut wrapped = String::new();
     for line in b16.lines() {
-        if let Some(rest) = line.strip_prefix("02:") {
+        if let Some(rest) = line.trim_start().strip_prefix("02:") {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             let mid = tokens.len() / 2;
             wrapped.push_str(&format!("02: {}\n", tokens[..mid].join(" ")));
@@ -774,18 +778,19 @@ fn base16_full_scan_reports_all_errors_and_actionable_hints_without_parity() {
     // - line 06: dropped 1 hex digit -> 37 hex digits (must mention 38 hex digits for a full line)
     let damaged: String = b16
         .lines()
-        .filter(|l| !l.starts_with("05:"))
+        .filter(|l| !l.trim_start().starts_with("05:"))
         .map(|l| {
-            if l.starts_with("02:") {
-                let mut s = l.to_string();
-                s.replace_range(4..8, "FFFF");
-                s
-            } else if l.starts_with("04:") {
-                let mut s = l.to_string();
-                s.replace_range(4..5, "O");
-                s
-            } else if l.starts_with("06:") {
-                l[..l.len() - 1].to_string()
+            let s = l.trim_start();
+            if s.starts_with("02:") {
+                let mut m = s.to_string();
+                m.replace_range(4..8, "FFFF");
+                m
+            } else if s.starts_with("04:") {
+                let mut m = s.to_string();
+                m.replace_range(4..5, "O");
+                m
+            } else if s.starts_with("06:") {
+                s[..s.len() - 1].to_string()
             } else {
                 l.to_string()
             }
@@ -869,15 +874,16 @@ fn base16_parity_failure_reports_exact_recovery_gap_and_damaged_parity() {
     // + 1 damaged parity line (P03) leaving 2 usable parity lines (P01, P02) -> gap = 1!
     let damaged: String = b16
         .lines()
-        .filter(|l| !l.starts_with("01:"))
+        .filter(|l| !l.trim_start().starts_with("01:"))
         .map(|l| {
-            if l.starts_with("04:") {
+            let s = l.trim_start();
+            if s.starts_with("04:") {
                 "04: 0000 0000 0000 0000 0000 0000 0000 0000  123456".to_string()
-            } else if l.starts_with("06:") {
-                let mut s = l.to_string();
-                s.replace_range(4..5, "O");
-                s
-            } else if l.starts_with("P03:") {
+            } else if s.starts_with("06:") {
+                let mut m = s.to_string();
+                m.replace_range(4..5, "O");
+                m
+            } else if s.starts_with("P03:") {
                 "P03: 0000 0000 0000 0000 0000 0000 0000 0000  123456".to_string()
             } else {
                 l.to_string()
@@ -914,10 +920,11 @@ fn base16_parity_failure_reports_exact_recovery_gap_and_damaged_parity() {
     // When ALL parity lines are damaged (0 valid parity lines), report 0 valid parity + hint.
     let zero_valid_parity: String = b16
         .lines()
-        .filter(|l| !l.starts_with("02:"))
+        .filter(|l| !l.trim_start().starts_with("02:"))
         .map(|l| {
-            if l.starts_with("P0") {
-                let prefix = &l[..4];
+            let s = l.trim_start();
+            if s.starts_with("P0") {
+                let prefix = &s[..4];
                 format!("{prefix} 0000 0000 0000 0000 0000 0000 0000 0000  123456")
             } else {
                 l.to_string()
@@ -960,14 +967,15 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
     // line 29 is full 16 bytes -> cannot prove whether trailing lines after 29 are missing).
     let drop_1_to_5_and_30: String = b16
         .lines()
-        .filter(|l| !l.starts_with('#'))
+        .filter(|l| !l.trim_start().starts_with('#'))
         .filter(|l| {
-            !l.starts_with("01:")
-                && !l.starts_with("02:")
-                && !l.starts_with("03:")
-                && !l.starts_with("04:")
-                && !l.starts_with("05:")
-                && !l.starts_with("30:")
+            let s = l.trim_start();
+            !s.starts_with("01:")
+                && !s.starts_with("02:")
+                && !s.starts_with("03:")
+                && !s.starts_with("04:")
+                && !s.starts_with("05:")
+                && !s.starts_with("30:")
         })
         .map(|l| format!("{l}\n"))
         .collect();
@@ -989,12 +997,13 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
     let drop_with_header_intact: String = b16
         .lines()
         .filter(|l| {
-            !l.starts_with("02:")
-                && !l.starts_with("03:")
-                && !l.starts_with("05:")
-                && !l.starts_with("06:")
-                && !l.starts_with("04:")
-                && !l.starts_with("30:")
+            let s = l.trim_start();
+            !s.starts_with("02:")
+                && !s.starts_with("03:")
+                && !s.starts_with("05:")
+                && !s.starts_with("06:")
+                && !s.starts_with("04:")
+                && !s.starts_with("30:")
         })
         .map(|l| format!("{l}\n"))
         .collect();
@@ -1014,22 +1023,19 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
     // but fail cross-line parity recomputation against recovered data!
     let p01_body = b16
         .lines()
-        .find(|l| l.starts_with("P01:"))
-        .unwrap()
-        .strip_prefix("P01:")
+        .find_map(|l| l.trim_start().strip_prefix("P01:"))
         .unwrap();
     let p02_body = b16
         .lines()
-        .find(|l| l.starts_with("P02:"))
-        .unwrap()
-        .strip_prefix("P02:")
+        .find_map(|l| l.trim_start().strip_prefix("P02:"))
         .unwrap();
     let swapped_p1_p2: String = b16
         .lines()
         .map(|l| {
-            if l.starts_with("P01:") {
+            let s = l.trim_start();
+            if s.starts_with("P01:") {
                 format!("P01:{p02_body}\n")
-            } else if l.starts_with("P02:") {
+            } else if s.starts_with("P02:") {
                 format!("P02:{p01_body}\n")
             } else {
                 format!("{l}\n")
@@ -1044,13 +1050,19 @@ fn base16_parity_trailing_line_loss_and_swapped_parity_verification() {
     // Extra valid rows must not mask the swapped labels.
     let missing = swapped_p1_p2
         .lines()
-        .filter(|l| !l.starts_with("01:") && !l.starts_with("04:"))
+        .filter(|l| {
+            let s = l.trim_start();
+            !s.starts_with("01:") && !s.starts_with("04:")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(decode_base16_to_raw(&missing).is_err());
     let fixed = missing
         .lines()
-        .filter(|l| !l.starts_with("P01:") && !l.starts_with("P02:"))
+        .filter(|l| {
+            let s = l.trim_start();
+            !s.starts_with("P01:") && !s.starts_with("P02:")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let (recovered, report) = decode_base16_to_raw_with_report(&fixed).unwrap();
@@ -1097,7 +1109,7 @@ fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() 
     // 1. Delete line 30 only -> must report missing line 30 instead of generic SHA-256 mismatch.
     let drop_30: String = b16
         .lines()
-        .filter(|l| !l.starts_with("30:"))
+        .filter(|l| !l.trim_start().starts_with("30:"))
         .map(|l| format!("{l}\n"))
         .collect();
     let err1 = decode_base16_to_raw(&drop_30).unwrap_err();
@@ -1120,12 +1132,13 @@ fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() 
     //    NOT falsely blame line 02 for 3+ corrupted bytes!
     let erasure_02_drop_30: String = b16
         .lines()
-        .filter(|l| !l.starts_with("30:"))
+        .filter(|l| !l.trim_start().starts_with("30:"))
         .map(|l| {
-            if l.starts_with("02:") {
-                let mut s = l.to_string();
-                s.replace_range(4..6, "??");
-                s
+            let s = l.trim_start();
+            if s.starts_with("02:") {
+                let mut m = s.to_string();
+                m.replace_range(4..6, "??");
+                m
             } else {
                 l.to_string()
             }
@@ -1155,12 +1168,16 @@ fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() 
     // 3. Delete lines 29 and 30 with a 1-byte typo on line 02 -> reports lines 29 and 30 missing.
     let typo_02_drop_29_30: String = b16
         .lines()
-        .filter(|l| !l.starts_with("29:") && !l.starts_with("30:"))
+        .filter(|l| {
+            let s = l.trim_start();
+            !s.starts_with("29:") && !s.starts_with("30:")
+        })
         .map(|l| {
-            if l.starts_with("02:") {
-                let mut s = l.to_string();
-                s.replace_range(4..6, "FF");
-                s
+            let s = l.trim_start();
+            if s.starts_with("02:") {
+                let mut m = s.to_string();
+                m.replace_range(4..6, "FF");
+                m
             } else {
                 l.to_string()
             }
@@ -1178,7 +1195,10 @@ fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() 
     // 4. Truncation inside the fingerprint table still gives the exact row count.
     let only_01_02: String = b16
         .lines()
-        .filter(|l| l.starts_with("01:") || l.starts_with("02:"))
+        .filter(|l| {
+            let s = l.trim_start();
+            s.starts_with("01:") || s.starts_with("02:")
+        })
         .map(|l| format!("{l}\n"))
         .collect();
     let err4 = decode_base16_to_raw(&only_01_02).unwrap_err();
@@ -1199,9 +1219,10 @@ fn base16_without_parity_detects_missing_trailing_lines_even_with_line_repair() 
     };
     let suffix_typo_01_04_drop_30: String = b16
         .lines()
-        .filter(|l| !l.starts_with("30:"))
+        .filter(|l| !l.trim_start().starts_with("30:"))
         .map(|l| {
-            if l.starts_with("01:") || l.starts_with("04:") {
+            let s = l.trim_start();
+            if s.starts_with("01:") || s.starts_with("04:") {
                 format!("{}\n", flip_last_hex(l))
             } else {
                 format!("{l}\n")
@@ -1245,14 +1266,18 @@ fn base16_high_parity_does_not_search_around_conflicting_rows() {
     };
     let b16 = backup.encode_base16(Some(&meta)).unwrap();
 
-    let rows: Vec<_> = b16.lines().filter(|line| line.starts_with('P')).collect();
+    let rows: Vec<_> = b16
+        .lines()
+        .filter(|line| line.trim_start().starts_with('P'))
+        .collect();
     let data: Vec<_> = b16
         .lines()
         .filter(|l| {
-            !l.starts_with('P')
+            let s = l.trim_start();
+            !s.starts_with('P')
                 && !["01:", "02:", "03:", "04:", "05:"]
                     .iter()
-                    .any(|label| l.starts_with(label))
+                    .any(|label| s.starts_with(label))
         })
         .collect();
     for bad in [&[1usize][..], &[1, 3, 12], &[1, 2, 3, 4, 5]] {
@@ -1324,7 +1349,7 @@ fn base16_edge_fixes_typo_p_header_miscorrection_row01_suffix_and_gaps() {
     let bad_magic_miscorrection: String = b16_p2
         .lines()
         .map(|l| {
-            if l.starts_with("01:") {
+            if l.trim_start().starts_with("01:") {
                 format!("{fake_line01}\n")
             } else {
                 format!("{l}\n")
@@ -1340,7 +1365,7 @@ fn base16_edge_fixes_typo_p_header_miscorrection_row01_suffix_and_gaps() {
     let row01_no_suffix: String = b16
         .lines()
         .map(|l| {
-            if l.starts_with("01:") {
+            if l.trim_start().starts_with("01:") {
                 format!("{}\n", l[..l.len() - 6].trim_end())
             } else {
                 format!("{l}\n")
@@ -1358,7 +1383,10 @@ fn base16_edge_fixes_typo_p_header_miscorrection_row01_suffix_and_gaps() {
     // 4. Consecutive missing rows 03 and 04 without parity -> reports both line 3 and line 4.
     let missing_3_4: String = b16
         .lines()
-        .filter(|l| !l.starts_with("03:") && !l.starts_with("04:"))
+        .filter(|l| {
+            let s = l.trim_start();
+            !s.starts_with("03:") && !s.starts_with("04:")
+        })
         .map(|l| format!("{l}\n"))
         .collect();
     let err_3_4 = decode_base16_to_raw(&missing_3_4).unwrap_err();
@@ -1375,22 +1403,19 @@ fn base16_edge_fixes_typo_p_header_miscorrection_row01_suffix_and_gaps() {
     // 5. Mismatched parity returns InvalidFormat (no misleading "on line 1").
     let p01_body = b16_p2
         .lines()
-        .find(|l| l.starts_with("P01:"))
-        .unwrap()
-        .strip_prefix("P01:")
+        .find_map(|l| l.trim_start().strip_prefix("P01:"))
         .unwrap();
     let p02_body = b16_p2
         .lines()
-        .find(|l| l.starts_with("P02:"))
-        .unwrap()
-        .strip_prefix("P02:")
+        .find_map(|l| l.trim_start().strip_prefix("P02:"))
         .unwrap();
     let swapped: String = b16_p2
         .lines()
         .map(|l| {
-            if l.starts_with("P01:") {
+            let s = l.trim_start();
+            if s.starts_with("P01:") {
                 format!("P01:{p02_body}\n")
-            } else if l.starts_with("P02:") {
+            } else if s.starts_with("P02:") {
                 format!("P02:{p01_body}\n")
             } else {
                 format!("{l}\n")
@@ -1444,7 +1469,7 @@ fn base16_retry_recomputes_extent_trailing_p_magic_keys_and_label_width() {
     let miscorrected_extent: String = b16_p1
         .lines()
         .map(|l| {
-            if l.starts_with("01:") {
+            if l.trim_start().starts_with("01:") {
                 format!("{fake_row01}\n")
             } else {
                 format!("{l}\n")
@@ -1475,7 +1500,7 @@ fn base16_retry_recomputes_extent_trailing_p_magic_keys_and_label_width() {
     let miscorrected_plus3_doc: String = b16_p1
         .lines()
         .map(|l| {
-            if l.starts_with("01:") {
+            if l.trim_start().starts_with("01:") {
                 format!("{fake_plus3_row01}\n")
             } else {
                 format!("{l}\n")
@@ -1491,7 +1516,7 @@ fn base16_retry_recomputes_extent_trailing_p_magic_keys_and_label_width() {
     let replace_last_char_with_p = |doc: &str, prefix: &str| -> String {
         doc.lines()
             .map(|l| {
-                if l.starts_with(prefix) {
+                if l.trim_start().starts_with(prefix) {
                     let trimmed = l.trim_end();
                     format!("{}P\n", &trimmed[..trimmed.len() - 1])
                 } else {
@@ -1523,10 +1548,11 @@ fn base16_retry_recomputes_extent_trailing_p_magic_keys_and_label_width() {
     let drop_one_with_spaced_p: String = b16_p1
         .lines()
         .map(|l| {
-            if l.starts_with(&last_prefix_2b) {
+            let s = l.trim_start();
+            if s.starts_with(&last_prefix_2b) {
                 let trimmed = l.trim_end();
                 format!("{}\n", &trimmed[..trimmed.len() - 1])
-            } else if let Some(rest) = l.strip_prefix("P01:") {
+            } else if let Some(rest) = s.strip_prefix("P01:") {
                 format!("P 01:{rest}\n")
             } else {
                 format!("{l}\n")
@@ -1541,7 +1567,7 @@ fn base16_retry_recomputes_extent_trailing_p_magic_keys_and_label_width() {
     let parity_body_typo_p: String = b16_p2
         .lines()
         .map(|l| {
-            if let Some(rest) = l.strip_prefix("P01: ") {
+            if let Some(rest) = l.trim_start().strip_prefix("P01: ") {
                 let mut chars: Vec<char> = rest.chars().collect();
                 chars[0] = 'P';
                 format!("P01: {}\n", chars.into_iter().collect::<String>())
@@ -1640,7 +1666,8 @@ P01: 91FB DD7D 5C5F A18A 5081 09E7 3D30 C96C  60D4C1
     let last_prefix = format!("{n_lines:02}:");
     let mut with_data_keys = format!("{keys_no_parity}\n");
     for l in b16_p2.lines() {
-        if l.starts_with("# Keys:") || l.starts_with("01:") || l.starts_with(&last_prefix) {
+        let s = l.trim_start();
+        if s.starts_with("# Keys:") || s.starts_with("01:") || s.starts_with(&last_prefix) {
             continue;
         }
         with_data_keys.push_str(l);
@@ -1669,7 +1696,7 @@ P01: 91FB DD7D 5C5F A18A 5081 09E7 3D30 C96C  60D4C1
     let big_last_prefix = format!("{big_n:03}:");
     let big_missing_last: String = big_b16
         .lines()
-        .filter(|l| !l.starts_with(&big_last_prefix))
+        .filter(|l| !l.trim_start().starts_with(&big_last_prefix))
         .map(|l| format!("{l}\n"))
         .collect();
     let err_big = decode_base16_to_raw(&big_missing_last).unwrap_err();
@@ -1688,10 +1715,11 @@ P01: 91FB DD7D 5C5F A18A 5081 09E7 3D30 C96C  60D4C1
     // Corrupt 1 byte on P001 and delete row 005 -> both 3-digit data & parity labels recorded.
     let mut big_damaged = String::new();
     for l in big_p100.lines() {
-        if l.starts_with("005:") {
+        let s = l.trim_start();
+        if s.starts_with("005:") {
             continue;
         }
-        if let Some(rest) = l.strip_prefix("P001: ") {
+        if let Some(rest) = s.strip_prefix("P001: ") {
             let mut chars: Vec<char> = rest.chars().collect();
             chars[0] = if chars[0] == '0' { '1' } else { '0' };
             let mutated: String = chars.into_iter().collect();

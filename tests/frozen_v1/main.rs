@@ -114,6 +114,7 @@ fn unhex(hex: &str) -> impl Iterator<Item = u8> + '_ {
 // Only read canonical, intact fixture rows. No paperkey6 parser or RS code.
 fn rows(text: &str) -> Vec<(&str, String)> {
     text.lines()
+        .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| {
             let (label, hex) = line.split_once(':').unwrap();
